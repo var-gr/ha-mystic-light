@@ -1,0 +1,3 @@
+# The bridge runs with ZERO third-party dependencies using only Python's standard library.
+# Install the optional package below if you want automatic mDNS / Zeroconf discovery in Home Assistant:
+zeroconf>=0.131.0

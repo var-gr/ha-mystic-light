@@ -1,0 +1,80 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows Installer & Publish Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}"
+            $tag = "v$ver"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart("v")
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building release $tag ($ver)"
+
+      - name: Run unit & integration tests
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build EXE, Setup Installer, Portable ZIP, and SHA256SUMS
+        shell: pwsh
+        run: .\installer\build_installer.ps1 -Version "${{ steps.version.outputs.version }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "MSI Mystic Light for Home Assistant ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            - **`MSI-Mystic-Light-Bridge-Setup-${{ steps.version.outputs.tag }}.exe`** *(Recommended)* — One-click Windows installer. Installs the `MSIMysticLightBridge` Windows Service (`LocalSystem`), Windows Firewall rule (TCP `7420`), optional signed PawnIO 2.x driver (for direct DDR5/DDR4 RGB RAM sync), and the non-admin System Tray app.
+            - **`MSI-Mystic-Light-Bridge.exe`** — Standalone single-file executable (portable tray app / `--service` host).
+            - **`MSI-Mystic-Light-Bridge-Portable-${{ steps.version.outputs.tag }}.zip`** — Portable archive with the standalone EXE and PowerShell service installer script.
+            - **`SHA256SUMS.txt`** — SHA-256 verification checksums for all release files.
+
+            ## Home Assistant Integration
+            Install via **HACS → Integrations → Custom Repositories** (`https://github.com/var-gr/ha-mystic-light`) or copy `custom_components/msi_mystic_light` to `/config/custom_components/`.
+          files: |
+            release/MSI-Mystic-Light-Bridge-Setup-*.exe
+            release/MSI-Mystic-Light-Bridge.exe
+            release/MSI-Mystic-Light-Bridge-Portable-*.zip
+            release/SHA256SUMS.txt

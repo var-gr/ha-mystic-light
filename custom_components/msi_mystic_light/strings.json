@@ -1,0 +1,59 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to MSI Mystic Light Bridge",
+        "description": "Enter the IP address and port of the MSI Mystic Light Bridge running on your PC.",
+        "data": {
+          "host": "PC IP Address or Hostname",
+          "port": "Bridge Port",
+          "access_token": "API Token (optional)",
+          "scan_interval": "Polling Interval (seconds)"
+        }
+      },
+      "zeroconf_confirm": {
+        "title": "Discovered MSI Mystic Light Bridge",
+        "description": "Do you want to add **{name}** at `{host}:{port}`?",
+        "data": {
+          "access_token": "API Token (leave blank if not set)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate MSI Mystic Light Bridge",
+        "description": "The bridge rejected the configured API token. Enter the updated token below.",
+        "data": {
+          "access_token": "API Token"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure MSI Mystic Light Bridge",
+        "description": "Update the connection details for your MSI Mystic Light Bridge.",
+        "data": {
+          "host": "PC IP Address or Hostname",
+          "port": "Bridge Port",
+          "access_token": "API Token (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the bridge. Make sure bridge/msi_bridge.py is running on your PC and port 7420 is allowed in Windows Firewall.",
+      "invalid_auth": "Invalid API token.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This MSI Mystic Light Bridge is already configured.",
+      "reauth_successful": "Re-authentication succeeded.",
+      "reconfigure_successful": "Connection settings updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MSI Mystic Light Options",
+        "data": {
+          "scan_interval": "Polling Interval (seconds)"
+        }
+      }
+    }
+  }
+}

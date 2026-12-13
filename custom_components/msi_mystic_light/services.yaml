@@ -1,0 +1,82 @@
+set_all_color:
+  name: Set all lights
+  description: Set the color, style, brightness, power state, or speed for every MSI Mystic Light zone on a device or bridge.
+  fields:
+    device_id:
+      name: Device ID
+      description: Optional bridge device ID (for example, MSI_MB). Omit to target all devices.
+      example: "MSI_MB"
+      selector:
+        text:
+    state:
+      name: Power state
+      description: Turn zones on or off.
+      example: "on"
+      selector:
+        select:
+          options:
+            - "on"
+            - "off"
+    rgb_color:
+      name: RGB color
+      description: Target RGB color as [R, G, B] (0-255).
+      example: "[255, 46, 76]"
+      selector:
+        color_rgb:
+    style:
+      name: Style / Effect
+      description: Native Mystic Light style name (for example, Steady, Breathing, Rainbow, Off).
+      example: "Steady"
+      selector:
+        text:
+    brightness_pct:
+      name: Brightness (%)
+      description: Target brightness percentage (0-100).
+      example: 80
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    speed:
+      name: Effect speed
+      description: Hardware animation speed index (device-dependent range, typically 0-2).
+      example: 1
+      selector:
+        number:
+          min: 0
+          max: 10
+
+set_style:
+  name: Set lighting style
+  description: Apply a native Mystic Light style/effect to a specific LED zone or to all zones.
+  fields:
+    style:
+      name: Style / Effect
+      description: Native Mystic Light style name (for example, Steady, Breathing, Rainbow, Off).
+      required: true
+      example: "Breathing"
+      selector:
+        text:
+    device_id:
+      name: Device ID
+      description: Optional bridge device ID (for example, MSI_MB).
+      example: "MSI_MB"
+      selector:
+        text:
+    led_index:
+      name: LED index
+      description: Optional zone index on the specified device. Omit to apply to all zones.
+      example: 0
+      selector:
+        number:
+          min: 0
+          max: 64
+    speed:
+      name: Effect speed
+      description: Optional animation speed index.
+      example: 1
+      selector:
+        number:
+          min: 0
+          max: 10

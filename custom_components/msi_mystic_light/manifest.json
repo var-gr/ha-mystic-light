@@ -1,0 +1,18 @@
+{
+  "domain": "msi_mystic_light",
+  "name": "MSI Mystic Light",
+  "codeowners": ["@var-gr"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/var-gr/ha-mystic-light",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/var-gr/ha-mystic-light/issues",
+  "requirements": [],
+  "version": "1.0.0",
+  "zeroconf": [
+    {
+      "type": "_msi-mystic-light._tcp.local."
+    }
+  ]
+}

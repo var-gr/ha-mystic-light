@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Build & Release artifacts
+build/
+dist/
+release/
+Output/
+*.spec
+*.exe
+*.zip
+*.msi
+
+# Runtime-downloaded third-party binaries (fetched automatically at build/install time)
+bridge/sdk/
+bridge/assets/SmbusPIIX4.bin
+
+# Logs & local runtime state
+*.log
+config.json
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
