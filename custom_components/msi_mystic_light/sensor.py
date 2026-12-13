@@ -21,6 +21,8 @@ async def async_setup_entry(
 ) -> None:
     """Set up MSI Mystic Light diagnostic sensors."""
     coordinator = entry.runtime_data
+    if not coordinator.expose_diagnostics:
+        return
     async_add_entities([MysticLightBackendSensor(coordinator)])
 
 

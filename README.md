@@ -21,10 +21,11 @@ Verified live on **MSI PRO X870E-P WIFI (`MS-7E70`)** + **ADATA XPG Lancer Blade
   - **Button & Sensor entities** for hardware rescan and bridge diagnostics.
   - **Custom HA Actions:** `msi_mystic_light.set_all_color` and `msi_mystic_light.set_style`.
 - **Easy Windows Setup Installer + Background Service + System Tray App:**
-  - Single-click Windows installer (`MSI-Mystic-Light-Bridge-Setup-v1.0.0.exe`) installs the `MSIMysticLightBridge` Windows Service (`LocalSystem`), Firewall rule (TCP `7420`), optional signed **PawnIO 2.x** driver for direct DDR5 RAM sync, and System Tray app.
+  - Single-click Windows installer (`MSI-Mystic-Light-Bridge-Setup-vX.Y.Z.exe`) installs the `MSIMysticLightBridge` Windows Service (`LocalSystem`), Firewall rule (TCP `7420`), optional signed **PawnIO 2.x** driver for direct DDR5 RAM sync, and System Tray app.
   - **Zero UAC / Admin prompts** after installation — the tray icon runs as a normal user and talks to the background service over a loopback-only control API.
+  - **Customizable Home Assistant Entities** — choose **All Sync Only (Single Light)**, **Group Controls Only**, **All Devices & Zones**, or a **Custom Selection** checklist; optionally hide Speed sliders, MSI Center switches, or Diagnostics, and set a custom `All Sync` display name.
+  - **Lighting & Hardware Controls** — automatic **RAM ↔ Motherboard Sync**, **DDR5 RAM Brightness Scale (10–100%)**, **Startup Lighting Action** (`keep` / `off` / custom color), **Turn Off on Windows Shutdown**, live color picker, and configurable OpenRGB SDK settings.
   - **Disable / MSI Center Only Mode** — uncheck **Enable Bridge** from the tray anytime to stop the LAN server, release all hardware handles, and hand exclusive control back to MSI Center.
-  - **Automatic RAM ↔ Motherboard Sync** — changing Motherboard `All Sync` automatically mirrors color, brightness, style, and On/Off to your DDR5 RGB RAM (toggleable anytime).
   - **Secure by Default** — auto-generates a 256-bit API key (`mlk_...`) on first launch; create, copy, rotate, or revoke multiple named API keys from the tray UI.
   - **Built-in Web Dashboard** at `http://<pc-ip>:7420/` for quick browser testing.
 
@@ -45,7 +46,7 @@ Verified live on **MSI PRO X870E-P WIFI (`MS-7E70`)** + **ADATA XPG Lancer Blade
 
 ### Part 1 — Install the Bridge on Your PC (2 Minutes)
 
-1. Go to [**Releases**](https://github.com/var-gr/ha-mystic-light/releases/latest) and download **`MSI-Mystic-Light-Bridge-Setup-v1.0.0.exe`**.
+1. Go to [**Releases**](https://github.com/var-gr/ha-mystic-light/releases/latest) and download **`MSI-Mystic-Light-Bridge-Setup-v*.exe`**.
 2. Run the installer and keep the default checked options:
    - **Install Windows Background Service** *(no admin prompts needed later)*
    - **Allow TCP port 7420 in Windows Firewall** *(Private/Domain LAN only)*

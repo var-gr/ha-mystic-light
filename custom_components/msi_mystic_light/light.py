@@ -68,6 +68,13 @@ class MysticLightEntity(CoordinatorEntity[MysticLightCoordinator], LightEntity):
         self._attr_name = (led or {}).get("name") or f"LED {led_index}"
 
     @property
+    def name(self) -> str | None:
+        led = self._led
+        if led and led.get("name"):
+            return str(led["name"])
+        return self._attr_name
+
+    @property
     def _led(self) -> dict[str, Any] | None:
         return self.coordinator.get_led(self._device_id, self._led_index)
 
@@ -182,13 +189,32 @@ class MysticLightEntity(CoordinatorEntity[MysticLightCoordinator], LightEntity):
         except MysticLightApiError as err:
             raise HomeAssistantError(str(err)) from err
 
-        if "led" in resp and not (
-            self._device_id == "MSI_MB"
-            and (self._led_index == 17 or (self._attr_name or "").strip().lower() in ("all sync", "select all"))
-        ):
+        await self._async_apply_led_response(resp)
+
+    def _is_group_led(self) -> bool:
+        led_name = ((self._led or {}).get("name") or self._attr_name or "").strip().lower()
+        if self._device_id == "MSI_MB":
+            return self._led_index == 17 or led_name in ("all sync", "select all")
+        if self._device_id == "ENE_DRAM":
+            return self._led_index == 0 or led_name == "all ram"
+        return False
+
+    def _apply_led_response_sync(self, resp: dict[str, Any]) -> bool:
+        """Apply immediate cached state from a set_led response. Returns True if refresh still needed."""
+        if isinstance(resp.get("devices"), list):
+            self.coordinator.update_cached_devices(resp["devices"])
+            return False
+        if "led" in resp:
             self.coordinator.update_cached_led(self._device_id, resp["led"])
-        else:
-            await self.coordinator.async_request_refresh()
+            return self._is_group_led()
+        return True
+
+    async def _async_apply_led_response(self, resp: dict[str, Any]) -> None:
+        needs_refresh = self._apply_led_response_sync(resp)
+        if needs_refresh:
+            # Use async_refresh() instead of async_request_refresh() so we bypass
+            # Home Assistant's 10-second debouncer cooldown.
+            await self.coordinator.async_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the LED zone off."""
@@ -201,10 +227,4 @@ class MysticLightEntity(CoordinatorEntity[MysticLightCoordinator], LightEntity):
         except MysticLightApiError as err:
             raise HomeAssistantError(str(err)) from err
 
-        if "led" in resp and not (
-            self._device_id == "MSI_MB"
-            and (self._led_index == 17 or (self._attr_name or "").strip().lower() in ("all sync", "select all"))
-        ):
-            self.coordinator.update_cached_led(self._device_id, resp["led"])
-        else:
-            await self.coordinator.async_request_refresh()
+        await self._async_apply_led_response(resp)

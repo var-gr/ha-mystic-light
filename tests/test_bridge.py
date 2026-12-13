@@ -638,6 +638,106 @@ class TestConfigAndTrayController(unittest.TestCase):
         self.assertEqual(on1.style, "Breathing")
         self.assertEqual(on1.rgb, (0, 0, 255))
 
+        # Verify RAM brightness scale reduces written RGB proportionally
+        scale_val = [50]
+        ram_scaled = PawnIoRamBackend(transport=smbus, brightness_scale_provider=lambda: scale_val[0])
+        ram_scaled.initialize()
+        smbus.rgb_writes.clear()
+        ram_scaled.set_led("ENE_DRAM", 1, state="on", rgb=(200, 100, 50), style="Steady", brightness=5)
+        self.assertEqual(smbus.rgb_writes[-1][2:], (100, 50, 25))
+
+    def test_exposure_filtering_modes_and_instant_group_response(self) -> None:
+        mb = MockBackend()
+        mb.initialize()
+
+        class _FakeRamBackend(MockBackend):
+            backend_name = "pawnio_ram"
+
+            def initialize(self) -> None:
+                from models import DeviceState, LedState
+
+                self._devices = [
+                    DeviceState(
+                        id="ENE_DRAM",
+                        name="DDR5 RGB RAM",
+                        leds=[
+                            LedState(0, "All RAM", True, (255, 0, 0), "Steady", ["Off", "Steady"], 5, 5, 1, 4),
+                            LedState(1, "RAM Stick 1", True, (255, 0, 0), "Steady", ["Off", "Steady"], 5, 5, 1, 4),
+                        ],
+                    )
+                ]
+
+        ram = _FakeRamBackend()
+        ram.initialize()
+        comp = CompositeBackend([mb, ram])
+        comp.initialize()
+
+        srv = MysticLightHTTPServer(
+            ("127.0.0.1", 0),
+            comp,
+            token="exp-tok",
+            exposure_options={
+                "ha_exposure_mode": "all_sync_only",
+                "expose_speed_controls": False,
+                "expose_msi_settings": False,
+                "expose_diagnostics": False,
+                "all_sync_name": "Gaming PC Lights",
+            },
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        auth = {"Authorization": "Bearer exp-tok"}
+        try:
+            st, data = _http_json(f"{base}/api/state", headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(len(data["devices"]), 1)
+            self.assertEqual(data["devices"][0]["id"], "MSI_MB")
+            self.assertEqual(len(data["devices"][0]["leds"]), 1)
+            self.assertEqual(data["devices"][0]["leds"][0]["name"], "Gaming PC Lights")
+            self.assertEqual(data["devices"][0]["leds"][0]["max_speed"], 0)
+            self.assertEqual(data["settings"], [])
+            self.assertFalse(data["expose_diagnostics"])
+
+            # POST to All Sync returns updated filtered devices list immediately AND syncs RAM behind the scenes
+            all_idx = data["devices"][0]["leds"][0]["index"]
+            st, resp = _http_json(
+                f"{base}/api/devices/MSI_MB/leds/{all_idx}",
+                method="POST",
+                body={"state": "off"},
+                headers=auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(resp["led"]["is_on"])
+            self.assertIn("devices", resp)
+            self.assertFalse(resp["devices"][0]["leds"][0]["is_on"])
+            # RAM was synced off behind the scenes even though hidden from HA!
+            self.assertFalse(ram.get_devices()[0].leds[0].is_on)
+
+            # Switch hot to group_only
+            srv.set_exposure_options({"ha_exposure_mode": "group_only"})
+            st, data2 = _http_json(f"{base}/api/state", headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual([d["id"] for d in data2["devices"]], ["MSI_MB", "ENE_DRAM"])
+            self.assertEqual(len(data2["devices"][0]["leds"]), 1)
+            self.assertEqual(len(data2["devices"][1]["leds"]), 1)
+
+            # Switch hot to custom hiding MSI_MB:1 and ENE_DRAM:1
+            srv.set_exposure_options(
+                {"ha_exposure_mode": "custom", "hidden_zones": ["MSI_MB:1", "ENE_DRAM:1"]}
+            )
+            st, data3 = _http_json(f"{base}/api/state", headers=auth)
+            self.assertEqual(st, 200)
+            mb_indices = [l["index"] for l in data3["devices"][0]["leds"]]
+            ram_indices = [l["index"] for l in data3["devices"][1]["leds"]]
+            self.assertNotIn(1, mb_indices)
+            self.assertEqual(ram_indices, [0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+            comp.close()
+
 
 if __name__ == "__main__":
     unittest.main()

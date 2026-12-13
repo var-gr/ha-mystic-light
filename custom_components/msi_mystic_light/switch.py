@@ -85,7 +85,7 @@ class MysticLightSettingSwitch(CoordinatorEntity[MysticLightCoordinator], Switch
         if "setting" in resp:
             self.coordinator.update_cached_setting(resp["setting"])
         else:
-            await self.coordinator.async_request_refresh()
+            await self.coordinator.async_refresh()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable this Mystic Light setting."""

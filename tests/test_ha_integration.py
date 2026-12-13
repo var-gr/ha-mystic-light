@@ -328,7 +328,57 @@ def _install_ha_and_deps_stubs() -> None:
 
     ha_dr = types.ModuleType("homeassistant.helpers.device_registry")
     ha_dr.DeviceInfo = dict  # type: ignore[attr-defined]
+
+    class _FakeDeviceRegistry:
+        def __init__(self) -> None:
+            self.devices: dict[str, Any] = {}
+
+        def async_remove_device(self, device_id: str) -> None:
+            self.devices.pop(device_id, None)
+
+    _dev_regs: dict[int, _FakeDeviceRegistry] = {}
+
+    def _dr_get(hass: Any) -> _FakeDeviceRegistry:
+        return _dev_regs.setdefault(id(hass), _FakeDeviceRegistry())
+
+    def _dr_entries_for_entry(reg: _FakeDeviceRegistry, entry_id: str) -> list[Any]:
+        return [d for d in reg.devices.values() if entry_id in getattr(d, "config_entries", {entry_id})]
+
+    ha_dr.async_get = _dr_get  # type: ignore[attr-defined]
+    ha_dr.async_entries_for_config_entry = _dr_entries_for_entry  # type: ignore[attr-defined]
     sys.modules["homeassistant.helpers.device_registry"] = ha_dr
+
+    ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
+
+    class _FakeEntityRegistry:
+        def __init__(self) -> None:
+            self.entities: dict[str, Any] = {}
+
+        def async_remove(self, entity_id: str) -> None:
+            self.entities.pop(entity_id, None)
+
+    _ent_regs: dict[int, _FakeEntityRegistry] = {}
+
+    def _er_get(hass: Any) -> _FakeEntityRegistry:
+        return _ent_regs.setdefault(id(hass), _FakeEntityRegistry())
+
+    def _er_entries_for_entry(reg: _FakeEntityRegistry, entry_id: str) -> list[Any]:
+        return [e for e in reg.entities.values() if e.config_entry_id == entry_id]
+
+    def _er_entries_for_device(
+        reg: _FakeEntityRegistry, device_id: str, include_disabled_entities: bool = False
+    ) -> list[Any]:
+        return [e for e in reg.entities.values() if e.device_id == device_id]
+
+    ha_er.async_get = _er_get  # type: ignore[attr-defined]
+    ha_er.async_entries_for_config_entry = _er_entries_for_entry  # type: ignore[attr-defined]
+    ha_er.async_entries_for_device = _er_entries_for_device  # type: ignore[attr-defined]
+    sys.modules["homeassistant.helpers.entity_registry"] = ha_er
+
+    ha_helpers = sys.modules["homeassistant.helpers"]
+    ha_helpers.config_validation = ha_cv  # type: ignore[attr-defined]
+    ha_helpers.device_registry = ha_dr  # type: ignore[attr-defined]
+    ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
 
     ha_ep = types.ModuleType("homeassistant.helpers.entity_platform")
     ha_ep.AddEntitiesCallback = Any  # type: ignore[attr-defined]
@@ -350,11 +400,18 @@ def _install_ha_and_deps_stubs() -> None:
             self.update_interval = update_interval
             self.data: Any = None
             self.last_update_success = True
+            self.request_refresh_calls = 0
+            self.refresh_calls = 0
 
         async def async_config_entry_first_refresh(self) -> None:
             self.data = await self._async_update_data()
 
         async def async_request_refresh(self) -> None:
+            self.request_refresh_calls += 1
+            self.data = await self._async_update_data()
+
+        async def async_refresh(self) -> None:
+            self.refresh_calls += 1
             self.data = await self._async_update_data()
 
         def async_set_updated_data(self, data: Any) -> None:
@@ -619,6 +676,84 @@ class TestHomeAssistantIntegrationEndToEnd(unittest.TestCase):
         # 9. Clean unload removes services
         self.assertTrue(await async_unload_entry(hass, entry))
         self.assertFalse(hass.services.has_service(DOMAIN, SERVICE_SET_ALL_COLOR))
+
+    def test_instant_all_sync_update_and_single_entity_exposure(self) -> None:
+        asyncio.run(self._run_async_single_entity_and_instant())
+
+    async def _run_async_single_entity_and_instant(self) -> None:
+        from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+        hass = HomeAssistant()
+        entry = ConfigEntry(
+            entry_id="entry_single_1",
+            domain=DOMAIN,
+            title="MSI",
+            data={"host": "127.0.0.1", "port": self.port, "access_token": "ha-token"},
+            options={"scan_interval": 10},
+            unique_id="uid-single-1",
+        )
+        hass.config_entries.add(entry)
+
+        # Configure bridge to Single-Entity (All Sync Only) mode with custom name
+        self.server.set_exposure_options(
+            {
+                "ha_exposure_mode": "all_sync_only",
+                "expose_speed_controls": False,
+                "expose_msi_settings": False,
+                "expose_diagnostics": False,
+                "all_sync_name": "PC RGB",
+            }
+        )
+
+        # Seed a stale entity & device to verify automatic pruning on setup/reload
+        ent_reg = er.async_get(hass)
+        dev_reg = dr.async_get(hass)
+        dev_reg.devices["dev_ram"] = types.SimpleNamespace(id="dev_ram", config_entries={entry.entry_id})
+        ent_reg.entities["light.stale_ram"] = types.SimpleNamespace(
+            entity_id="light.stale_ram",
+            unique_id="stale_uid_ram",
+            config_entry_id=entry.entry_id,
+            device_id="dev_ram",
+        )
+
+        self.assertTrue(await async_setup_entry(hass, entry))
+        # Stale RAM entity and empty RAM device should have been pruned
+        self.assertNotIn("light.stale_ram", ent_reg.entities)
+        self.assertNotIn("dev_ram", dev_reg.devices)
+
+        lights: list[Any] = []
+        numbers: list[Any] = []
+        switches: list[Any] = []
+        buttons: list[Any] = []
+        sensors: list[Any] = []
+        await setup_lights(hass, entry, lights.extend)
+        await setup_numbers(hass, entry, numbers.extend)
+        await setup_switches(hass, entry, switches.extend)
+        await setup_buttons(hass, entry, buttons.extend)
+        await setup_sensors(hass, entry, sensors.extend)
+
+        # Literally ONLY the single custom-named All Sync light entity is created
+        self.assertEqual(len(lights), 1)
+        self.assertEqual(lights[0].name, "PC RGB")
+        self.assertEqual(len(numbers), 0)
+        self.assertEqual(len(switches), 0)
+        self.assertEqual(len(buttons), 0)
+        self.assertEqual(len(sensors), 0)
+
+        # Toggling All Sync OFF must update immediately without hitting HA's debounced async_request_refresh
+        coordinator = entry.runtime_data
+        await lights[0].async_turn_off()
+        self.assertFalse(lights[0].is_on)
+        self.assertEqual(coordinator.request_refresh_calls, 0)
+        self.assertEqual(coordinator.refresh_calls, 0)
+
+        # Turning back ON updates immediately too
+        await lights[0].async_turn_on(rgb_color=(0, 255, 0))
+        self.assertTrue(lights[0].is_on)
+        self.assertEqual(lights[0].rgb_color, (0, 255, 0))
+        self.assertEqual(coordinator.request_refresh_calls, 0)
+
+        self.assertTrue(await async_unload_entry(hass, entry))
 
 
 if __name__ == "__main__":

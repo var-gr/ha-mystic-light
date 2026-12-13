@@ -25,7 +25,7 @@ import socket
 import sys
 import threading
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import colorchooser, messagebox, simpledialog, ttk
 from typing import Any, Callable
 import webbrowser
 
@@ -218,7 +218,9 @@ class BridgeController:
             b.initialize()
             return b
         if mode == "pawnio_ram":
-            b = PawnIoRamBackend()
+            b = PawnIoRamBackend(
+                brightness_scale_provider=lambda: self.config.ram_brightness_scale
+            )
             b.initialize()
             return b
 
@@ -240,7 +242,9 @@ class BridgeController:
 
         if sys.platform == "win32":
             try:
-                ram = PawnIoRamBackend()
+                ram = PawnIoRamBackend(
+                    brightness_scale_provider=lambda: self.config.ram_brightness_scale
+                )
                 ram.initialize()
                 children.append(ram)
             except Exception as err:  # noqa: BLE001
@@ -282,6 +286,24 @@ class BridgeController:
 
         raise BackendError("; ".join(errors))
 
+    def _exposure_options(self) -> dict[str, Any]:
+        return {
+            "ha_exposure_mode": self.config.ha_exposure_mode,
+            "hidden_zones": list(self.config.hidden_zones),
+            "expose_speed_controls": self.config.expose_speed_controls,
+            "expose_msi_settings": self.config.expose_msi_settings,
+            "expose_diagnostics": self.config.expose_diagnostics,
+            "all_sync_name": self.config.all_sync_name,
+        }
+
+    def sync_runtime_options(self) -> None:
+        """Apply non-restart settings (HA entity exposure, log level) to live server."""
+        with self._lock:
+            lvl = getattr(logging, self.config.log_level.upper(), logging.INFO)
+            logging.getLogger().setLevel(lvl)
+            if self.server is not None:
+                self.server.set_exposure_options(self._exposure_options())
+
     def start(self) -> bool:
         with self._lock:
             self.stop()
@@ -289,6 +311,9 @@ class BridgeController:
             if not self.config.enabled:
                 self._notify()
                 return False
+
+            lvl = getattr(logging, self.config.log_level.upper(), logging.INFO)
+            logging.getLogger().setLevel(lvl)
 
             try:
                 backend = self._create_backend()
@@ -307,6 +332,7 @@ class BridgeController:
                     backend=backend,
                     tokens=self.config.active_tokens(),
                     settings_manager=self.settings_manager,
+                    exposure_options=self._exposure_options(),
                 )
             except Exception as err:  # noqa: BLE001
                 self.last_error = str(err)
@@ -331,12 +357,34 @@ class BridgeController:
             self._wake_watcher = WindowsWakeWatcher(on_resume=server.reapply_last_state)
             self._wake_watcher.start()
 
+            # Optional startup lighting action
+            try:
+                action = (self.config.startup_action or "keep").lower()
+                if action == "off":
+                    kwargs: dict[str, Any] = {"state": "off"}
+                    backend.set_all(None, **kwargs)
+                    server.record_all_command(None, kwargs)
+                elif action == "color":
+                    rgb_list = self.config.startup_color or [255, 110, 84]
+                    rgb = (int(rgb_list[0]), int(rgb_list[1]), int(rgb_list[2]))
+                    kwargs = {
+                        "state": "on",
+                        "rgb": rgb,
+                        "style": "Steady",
+                        "brightness_pct": float(self.config.startup_brightness_pct),
+                    }
+                    backend.set_all(None, **kwargs)
+                    server.record_all_command(None, kwargs)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Startup lighting action (%s) failed: %s", self.config.startup_action, err)
+
             _LOGGER.info(
-                "Bridge started (backend=%s, host=%s, port=%d, auth=%s)",
+                "Bridge started (backend=%s, host=%s, port=%d, auth=%s, exposure=%s)",
                 backend.backend_name,
                 self.config.host,
                 self.config.port,
                 bool(self.config.active_tokens()),
+                self.config.ha_exposure_mode,
             )
             self._notify()
             return True
@@ -395,6 +443,15 @@ class BridgeController:
                 return self.start()
             self.stop()
             return True
+
+    def get_raw_devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.backend:
+                return []
+            try:
+                return [d.to_dict() for d in self.backend.get_devices()]
+            except Exception:
+                return []
 
     def get_device_summary(self) -> str:
         with self._lock:
@@ -507,6 +564,10 @@ class RemoteServiceController:
     def status_summary(self) -> str:
         base = str(self.last_status.get("status_summary") or "Service Connected")
         return f"Service · {base}"
+
+    def get_raw_devices(self) -> list[dict[str, Any]]:
+        self.refresh_status()
+        return list(self.last_status.get("devices") or [])
 
     def get_device_summary(self) -> str:
         devs = self.last_status.get("devices") or []
@@ -1073,6 +1134,8 @@ class SettingsWindow:
         self._win: tk.Toplevel | None = None
         self._show_keys = False
         self._msi_vars: dict[str, tk.BooleanVar] = {}
+        self._zone_vars: dict[str, tk.BooleanVar] = {}
+        self._startup_rgb: list[int] = list(controller.config.startup_color or [255, 110, 84])
 
     def show(self) -> None:
         if self._win is not None and self._win.winfo_exists():
@@ -1085,8 +1148,8 @@ class SettingsWindow:
         win = tk.Toplevel(self._root)
         self._win = win
         win.title(f"MSI Mystic Light Bridge v{BRIDGE_VERSION}")
-        win.geometry("680x560")
-        win.minsize(620, 500)
+        win.geometry("740x620")
+        win.minsize(680, 560)
         win.configure(bg=self.BG)
         ico = _asset_path("icon_active.ico")
         if ico.is_file():
@@ -1106,17 +1169,21 @@ class SettingsWindow:
             "TNotebook.Tab",
             background=self.CARD,
             foreground=self.FG,
-            padding=(14, 8),
-            font=("Segoe UI", 10, "bold"),
+            padding=(12, 8),
+            font=("Segoe UI", 9, "bold"),
         )
         style.map("TNotebook.Tab", background=[("selected", self.ACCENT)], foreground=[("selected", "#ffffff")])
         style.configure("Card.TFrame", background=self.CARD)
         style.configure("Bg.TFrame", background=self.BG)
         style.configure("TLabel", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10))
+        style.configure("Bold.TLabel", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10, "bold"))
         style.configure("Muted.TLabel", background=self.CARD, foreground=self.MUTED, font=("Segoe UI", 9))
         style.configure("Header.TLabel", background=self.BG, foreground=self.FG, font=("Segoe UI", 13, "bold"))
         style.configure("TCheckbutton", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10))
         style.map("TCheckbutton", background=[("active", self.CARD)])
+        style.configure("TRadiobutton", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10))
+        style.map("TRadiobutton", background=[("active", self.CARD)])
+        style.configure("TScale", background=self.CARD, troughcolor="#283044")
         style.configure("Accent.TButton", background=self.ACCENT, foreground="#ffffff", font=("Segoe UI", 9, "bold"), padding=(10, 6))
         style.map("Accent.TButton", background=[("active", "#e02440")])
         style.configure("TButton", background="#283044", foreground=self.FG, font=("Segoe UI", 9), padding=(10, 6))
@@ -1144,6 +1211,8 @@ class SettingsWindow:
         nb.pack(fill="both", expand=True, padx=14, pady=(6, 14))
 
         self._build_general_tab(nb)
+        self._build_ha_tab(nb)
+        self._build_lighting_tab(nb)
         self._build_api_keys_tab(nb)
         self._build_msi_center_tab(nb)
         self._refresh_all()
@@ -1157,15 +1226,14 @@ class SettingsWindow:
         self._var_host = tk.StringVar(value=cfg.host)
         self._var_port = tk.StringVar(value=str(cfg.port))
         self._var_backend = tk.StringVar(value=cfg.backend)
-        self._var_wake = tk.BooleanVar(value=cfg.restore_on_wake)
-        self._var_sync_ram = tk.BooleanVar(value=cfg.sync_ram_with_motherboard)
         self._var_flash = tk.BooleanVar(value=cfg.hid_persist_flash)
         self._var_zeroconf = tk.BooleanVar(value=cfg.zeroconf)
         self._var_startup = tk.BooleanVar(value=is_start_with_windows_enabled())
+        self._var_log_level = tk.StringVar(value=cfg.log_level)
 
         # Master Bridge Enable / MSI Center Only Mode
         mode_box = tk.Frame(tab, bg="#141824", bd=1, relief="solid", padx=12, pady=10)
-        mode_box.pack(fill="x", pady=(0, 14))
+        mode_box.pack(fill="x", pady=(0, 12))
         tk.Checkbutton(
             mode_box,
             text="Enable Home Assistant Bridge (uncheck to disable & use MSI Center only)",
@@ -1183,14 +1251,14 @@ class SettingsWindow:
             text="When disabled, the bridge stops its HTTP server, disables wake sync, and releases all HID/SDK handles so MSI Center has exclusive control.",
             bg="#141824",
             fg=self.MUTED,
-            wraplength=580,
+            wraplength=640,
             justify="left",
             font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(4, 0))
 
         # Connection Info Box
         info_box = tk.Frame(tab, bg="#141824", padx=12, pady=10)
-        info_box.pack(fill="x", pady=(0, 14))
+        info_box.pack(fill="x", pady=(0, 12))
         self._ha_info_lbl = tk.Label(
             info_box,
             text="",
@@ -1209,37 +1277,37 @@ class SettingsWindow:
         form = ttk.Frame(tab, style="Card.TFrame")
         form.pack(fill="x", pady=4)
         form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
 
-        ttk.Label(form, text="Bind Address:").grid(row=0, column=0, sticky="w", pady=5, padx=(0, 10))
-        ttk.Entry(form, textvariable=self._var_host, width=22).grid(row=0, column=1, sticky="w", pady=5)
+        ttk.Label(form, text="Bind Address:").grid(row=0, column=0, sticky="w", pady=5, padx=(0, 8))
+        ttk.Entry(form, textvariable=self._var_host, width=18).grid(row=0, column=1, sticky="w", pady=5, padx=(0, 18))
 
-        ttk.Label(form, text="HTTP Port:").grid(row=1, column=0, sticky="w", pady=5, padx=(0, 10))
-        ttk.Entry(form, textvariable=self._var_port, width=12).grid(row=1, column=1, sticky="w", pady=5)
+        ttk.Label(form, text="HTTP Port:").grid(row=0, column=2, sticky="w", pady=5, padx=(0, 8))
+        ttk.Entry(form, textvariable=self._var_port, width=10).grid(row=0, column=3, sticky="w", pady=5)
 
-        ttk.Label(form, text="Hardware Backend:").grid(row=2, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Hardware Backend:").grid(row=1, column=0, sticky="w", pady=5, padx=(0, 8))
         ttk.Combobox(
             form,
             textvariable=self._var_backend,
             values=("auto", "hid", "pawnio_ram", "sdk", "openrgb", "mock"),
             state="readonly",
-            width=14,
-        ).grid(row=2, column=1, sticky="w", pady=5)
+            width=15,
+        ).grid(row=1, column=1, sticky="w", pady=5, padx=(0, 18))
+
+        ttk.Label(form, text="Log Level:").grid(row=1, column=2, sticky="w", pady=5, padx=(0, 8))
+        ttk.Combobox(
+            form,
+            textvariable=self._var_log_level,
+            values=("INFO", "DEBUG", "WARNING"),
+            state="readonly",
+            width=10,
+        ).grid(row=1, column=3, sticky="w", pady=5)
 
         ttk.Checkbutton(
             tab,
-            text="Sync DDR5 RGB RAM with Motherboard All Sync automatically",
-            variable=self._var_sync_ram,
-        ).pack(anchor="w", pady=(10, 3))
-        ttk.Checkbutton(
-            tab,
-            text="Re-apply last Home Assistant lighting state after PC wakes from sleep",
-            variable=self._var_wake,
-        ).pack(anchor="w", pady=3)
-        ttk.Checkbutton(
-            tab,
-            text="Start with Windows (current user login)",
+            text="Start tray app with Windows (current user login)",
             variable=self._var_startup,
-        ).pack(anchor="w", pady=3)
+        ).pack(anchor="w", pady=(10, 3))
         ttk.Checkbutton(
             tab,
             text="Advertise mDNS / Zeroconf for Home Assistant auto-discovery (if installed)",
@@ -1252,12 +1320,210 @@ class SettingsWindow:
         ).pack(anchor="w", pady=3)
 
         btns = ttk.Frame(tab, style="Card.TFrame")
-        btns.pack(fill="x", pady=(14, 0))
-        ttk.Button(btns, text="Save & Apply", style="Accent.TButton", command=self._save_general).pack(side="right")
+        btns.pack(fill="x", side="bottom", pady=(14, 0))
+        ttk.Button(btns, text="Open Config / Logs Folder", command=self._open_data_folder).pack(side="left")
+        ttk.Button(btns, text="Save & Apply", style="Accent.TButton", command=self._save_all_settings).pack(side="right")
+
+    def _build_ha_tab(self, nb: ttk.Notebook) -> None:
+        tab = ttk.Frame(nb, style="Card.TFrame", padding=16)
+        nb.add(tab, text="Home Assistant")
+
+        cfg = self._controller.config
+        self._var_ha_mode = tk.StringVar(value=cfg.ha_exposure_mode)
+        self._var_expose_speed = tk.BooleanVar(value=cfg.expose_speed_controls)
+        self._var_expose_settings = tk.BooleanVar(value=cfg.expose_msi_settings)
+        self._var_expose_diag = tk.BooleanVar(value=cfg.expose_diagnostics)
+        self._var_all_sync_name = tk.StringVar(value=cfg.all_sync_name)
+
+        ttk.Label(tab, text="Entities Presented to Home Assistant", style="Bold.TLabel").pack(anchor="w")
+        ttk.Label(
+            tab,
+            text="Choose which lights appear in Home Assistant. RAM still stays synced automatically with All Sync when RAM Sync is enabled.",
+            style="Muted.TLabel",
+            wraplength=660,
+        ).pack(anchor="w", pady=(2, 8))
+
+        modes = [
+            (
+                "all_sync_only",
+                "All Sync Only (Single Light) — exposes ONLY the single motherboard All Sync light",
+            ),
+            (
+                "group_only",
+                "Group Controls Only — exposes All Sync (motherboard) + All RAM (hides individual headers/sticks)",
+            ),
+            (
+                "all",
+                "All Devices & Zones — exposes every detected motherboard header and DDR5 RAM stick",
+            ),
+            (
+                "custom",
+                "Custom Selection — manually choose which zones to expose below",
+            ),
+        ]
+        for val, label in modes:
+            ttk.Radiobutton(
+                tab,
+                text=label,
+                value=val,
+                variable=self._var_ha_mode,
+                command=self._on_ha_mode_changed,
+            ).pack(anchor="w", pady=2)
+
+        # Custom zone checklist container
+        self._custom_zones_box = tk.Frame(tab, bg="#141824", bd=1, relief="solid", padx=10, pady=8)
+        self._custom_zones_box.pack(fill="both", expand=True, pady=(8, 8))
+        self._zones_canvas = tk.Canvas(self._custom_zones_box, bg="#141824", highlightthickness=0, height=96)
+        self._zones_scroll = ttk.Scrollbar(self._custom_zones_box, orient="vertical", command=self._zones_canvas.yview)
+        self._zones_inner = tk.Frame(self._zones_canvas, bg="#141824")
+        self._zones_inner.bind(
+            "<Configure>",
+            lambda _e: self._zones_canvas.configure(scrollregion=self._zones_canvas.bbox("all")),
+        )
+        self._zones_canvas.create_window((0, 0), window=self._zones_inner, anchor="nw")
+        self._zones_canvas.configure(yscrollcommand=self._zones_scroll.set)
+        self._zones_canvas.pack(side="left", fill="both", expand=True)
+        self._zones_scroll.pack(side="right", fill="y")
+
+        # Extra HA entity toggles + custom name
+        opts_row = ttk.Frame(tab, style="Card.TFrame")
+        opts_row.pack(fill="x", pady=(4, 4))
+        ttk.Checkbutton(
+            opts_row,
+            text="Expose Effect Speed sliders",
+            variable=self._var_expose_speed,
+        ).grid(row=0, column=0, sticky="w", padx=(0, 18), pady=2)
+        ttk.Checkbutton(
+            opts_row,
+            text="Expose MSI Center & Bridge Settings switches",
+            variable=self._var_expose_settings,
+        ).grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(
+            opts_row,
+            text="Expose Diagnostic entities (Refresh button & Backend sensor)",
+            variable=self._var_expose_diag,
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+
+        name_row = ttk.Frame(tab, style="Card.TFrame")
+        name_row.pack(fill="x", pady=(6, 4))
+        ttk.Label(name_row, text="Custom 'All Sync' Light Name:").pack(side="left", padx=(0, 8))
+        ttk.Entry(name_row, textvariable=self._var_all_sync_name, width=26).pack(side="left")
+        ttk.Button(
+            name_row,
+            text="Single-Entity Preset",
+            command=self._apply_single_entity_preset,
+        ).pack(side="right")
+
+        ttk.Label(
+            tab,
+            text="Tip: After changing exposure settings, reload the integration in Home Assistant (Settings → Devices & Services → MSI Mystic Light → ⋮ → Reload) to prune removed entities.",
+            style="Muted.TLabel",
+            wraplength=660,
+        ).pack(anchor="w", pady=(4, 0))
+
+        btns = ttk.Frame(tab, style="Card.TFrame")
+        btns.pack(fill="x", side="bottom", pady=(10, 0))
+        ttk.Button(btns, text="Save & Apply", style="Accent.TButton", command=self._save_all_settings).pack(side="right")
+
+    def _build_lighting_tab(self, nb: ttk.Notebook) -> None:
+        tab = ttk.Frame(nb, style="Card.TFrame", padding=16)
+        nb.add(tab, text="Lighting")
+
+        cfg = self._controller.config
+        self._var_sync_ram = tk.BooleanVar(value=cfg.sync_ram_with_motherboard)
+        self._var_wake = tk.BooleanVar(value=cfg.restore_on_wake)
+        self._var_shutdown_off = tk.BooleanVar(value=cfg.turn_off_on_shutdown)
+        self._var_ram_scale = tk.IntVar(value=cfg.ram_brightness_scale)
+        self._var_startup_action = tk.StringVar(value=cfg.startup_action)
+        self._var_startup_bright = tk.IntVar(value=cfg.startup_brightness_pct)
+        self._var_openrgb_host = tk.StringVar(value=cfg.openrgb_host)
+        self._var_openrgb_port = tk.StringVar(value=str(cfg.openrgb_port))
+        self._var_openrgb_only_msi = tk.BooleanVar(value=cfg.openrgb_only_msi)
+
+        ttk.Label(tab, text="Sync & Power Behavior", style="Bold.TLabel").pack(anchor="w")
+        ttk.Checkbutton(
+            tab,
+            text="Sync DDR5 RGB RAM with Motherboard All Sync automatically",
+            variable=self._var_sync_ram,
+        ).pack(anchor="w", pady=(6, 2))
+        ttk.Checkbutton(
+            tab,
+            text="Re-apply last Home Assistant lighting state after PC wakes from sleep",
+            variable=self._var_wake,
+        ).pack(anchor="w", pady=2)
+        ttk.Checkbutton(
+            tab,
+            text="Turn off all LEDs when Windows shuts down (volatile off via service)",
+            variable=self._var_shutdown_off,
+        ).pack(anchor="w", pady=2)
+
+        # RAM Brightness Scale slider
+        ram_row = ttk.Frame(tab, style="Card.TFrame")
+        ram_row.pack(fill="x", pady=(8, 10))
+        ttk.Label(ram_row, text="DDR5 RAM Brightness Scale:").pack(side="left", padx=(0, 8))
+        self._ram_scale_lbl = ttk.Label(ram_row, text=f"{cfg.ram_brightness_scale}%", width=5)
+        self._ram_scale_lbl.pack(side="right")
+        ttk.Scale(
+            ram_row,
+            from_=10,
+            to=100,
+            variable=self._var_ram_scale,
+            command=lambda v: self._ram_scale_lbl.configure(text=f"{round(float(v))}%"),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        # Startup lighting action
+        ttk.Label(tab, text="On Bridge Startup", style="Bold.TLabel").pack(anchor="w", pady=(4, 4))
+        st_row = ttk.Frame(tab, style="Card.TFrame")
+        st_row.pack(fill="x", pady=2)
+        ttk.Label(st_row, text="Action:").pack(side="left", padx=(0, 8))
+        ttk.Combobox(
+            st_row,
+            textvariable=self._var_startup_action,
+            values=("keep", "off", "color"),
+            state="readonly",
+            width=10,
+        ).pack(side="left", padx=(0, 12))
+        self._startup_swatch = tk.Label(st_row, text="   ", width=4, relief="solid", bd=1)
+        self._startup_swatch.pack(side="left", padx=(0, 6))
+        self._update_startup_swatch()
+        ttk.Button(st_row, text="Pick Startup Color...", command=self._pick_startup_color).pack(side="left", padx=(0, 12))
+        ttk.Label(st_row, text="Brightness %:").pack(side="left", padx=(0, 4))
+        ttk.Spinbox(st_row, from_=10, to=100, increment=5, textvariable=self._var_startup_bright, width=5).pack(side="left")
+
+        # Live Quick Control bar
+        live_box = tk.Frame(tab, bg="#141824", padx=12, pady=10)
+        live_box.pack(fill="x", pady=(12, 10))
+        tk.Label(
+            live_box,
+            text="Live Hardware Control:",
+            bg="#141824",
+            fg=self.FG,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 10))
+        ttk.Button(live_box, text="Pick Live Color...", style="Accent.TButton", command=self._pick_live_color).pack(side="left", padx=(0, 6))
+        ttk.Button(live_box, text="Turn Lights Off", command=lambda: self._controller.quick_set_all(state="off")).pack(side="left")
+
+        # Optional OpenRGB SDK settings
+        ttk.Label(tab, text="OpenRGB SDK Server (Optional)", style="Bold.TLabel").pack(anchor="w", pady=(4, 4))
+        orgb_row = ttk.Frame(tab, style="Card.TFrame")
+        orgb_row.pack(fill="x", pady=2)
+        ttk.Label(orgb_row, text="Host:").pack(side="left", padx=(0, 6))
+        ttk.Entry(orgb_row, textvariable=self._var_openrgb_host, width=16).pack(side="left", padx=(0, 12))
+        ttk.Label(orgb_row, text="Port:").pack(side="left", padx=(0, 6))
+        ttk.Entry(orgb_row, textvariable=self._var_openrgb_port, width=8).pack(side="left", padx=(0, 14))
+        ttk.Checkbutton(
+            orgb_row,
+            text="MSI devices only",
+            variable=self._var_openrgb_only_msi,
+        ).pack(side="left")
+
+        btns = ttk.Frame(tab, style="Card.TFrame")
+        btns.pack(fill="x", side="bottom", pady=(10, 0))
+        ttk.Button(btns, text="Save & Apply", style="Accent.TButton", command=self._save_all_settings).pack(side="right")
 
     def _build_api_keys_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, style="Card.TFrame", padding=16)
-        nb.add(tab, text="API Keys & Security")
+        nb.add(tab, text="API Keys")
 
         self._var_require_auth = tk.BooleanVar(value=self._controller.config.require_auth)
         ttk.Checkbutton(
@@ -1273,8 +1539,8 @@ class SettingsWindow:
         tree.heading("key", text="API Key")
         tree.heading("created", text="Created")
         tree.column("name", width=150)
-        tree.column("key", width=310)
-        tree.column("created", width=140)
+        tree.column("key", width=340)
+        tree.column("created", width=150)
         tree.pack(fill="both", expand=True)
         self._keys_tree = tree
 
@@ -1291,12 +1557,12 @@ class SettingsWindow:
             tab,
             text="Paste any active API key into Home Assistant → MSI Mystic Light → API Token (sent as Authorization: Bearer <key>).",
             style="Muted.TLabel",
-            wraplength=600,
+            wraplength=640,
         ).pack(anchor="w", pady=(10, 0))
 
     def _build_msi_center_tab(self, nb: ttk.Notebook) -> None:
         tab = ttk.Frame(nb, style="Card.TFrame", padding=16)
-        nb.add(tab, text="MSI Center Settings")
+        nb.add(tab, text="MSI Center")
 
         self._msi_banner = tk.Frame(tab, bg="#141824", padx=12, pady=10)
         self._msi_banner.pack(fill="x", pady=(0, 12))
@@ -1306,7 +1572,7 @@ class SettingsWindow:
             bg="#141824",
             fg=self.MUTED,
             justify="left",
-            wraplength=440,
+            wraplength=480,
             font=("Segoe UI", 9),
         )
         self._msi_banner_lbl.pack(side="left", anchor="w")
@@ -1324,6 +1590,94 @@ class SettingsWindow:
         bottom.pack(fill="x", pady=(10, 0))
         ttk.Button(bottom, text="Refresh MSI Center Settings", command=self._refresh_msi_tab).pack(side="right")
 
+    def _update_startup_swatch(self) -> None:
+        r, g, b = (int(self._startup_rgb[0]), int(self._startup_rgb[1]), int(self._startup_rgb[2]))
+        hex_col = f"#{r:02x}{g:02x}{b:02x}"
+        self._startup_swatch.configure(bg=hex_col)
+
+    def _pick_startup_color(self) -> None:
+        r, g, b = self._startup_rgb
+        picked = colorchooser.askcolor(color=f"#{r:02x}{g:02x}{b:02x}", title="Choose Startup Color", parent=self._win)
+        if picked and picked[0]:
+            self._startup_rgb = [round(picked[0][0]), round(picked[0][1]), round(picked[0][2])]
+            self._update_startup_swatch()
+            self._var_startup_action.set("color")
+
+    def _pick_live_color(self) -> None:
+        picked = colorchooser.askcolor(title="Apply Live Color to All LEDs", parent=self._win)
+        if picked and picked[0]:
+            rgb = (round(picked[0][0]), round(picked[0][1]), round(picked[0][2]))
+            self._controller.quick_set_all(state="on", rgb=rgb, style="Steady")
+
+    def _apply_single_entity_preset(self) -> None:
+        """One-click preset: expose ONLY the single All Sync light to Home Assistant."""
+        self._var_ha_mode.set("all_sync_only")
+        self._var_expose_speed.set(False)
+        self._var_expose_settings.set(False)
+        self._var_expose_diag.set(False)
+        self._on_ha_mode_changed()
+
+    def _open_data_folder(self) -> None:
+        folder = (
+            self._controller.config_path.parent
+            if self._controller.config_path
+            else default_config_path().parent
+        )
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(folder))  # type: ignore[attr-defined]
+        except Exception as err:  # noqa: BLE001
+            messagebox.showerror("Open Folder", str(err), parent=self._win)
+
+    def _on_ha_mode_changed(self) -> None:
+        is_custom = self._var_ha_mode.get() == "custom"
+        state = "normal" if is_custom else "disabled"
+        for child in self._zones_inner.winfo_children():
+            if isinstance(child, tk.Checkbutton):
+                child.configure(state=state)
+
+    def _refresh_custom_zones(self) -> None:
+        for child in self._zones_inner.winfo_children():
+            child.destroy()
+        self._zone_vars.clear()
+
+        hidden = set(self._controller.config.hidden_zones or [])
+        devices = self._controller.get_raw_devices()
+        if not devices:
+            tk.Label(
+                self._zones_inner,
+                text="Start the bridge to list detected motherboard & RAM zones.",
+                bg="#141824",
+                fg=self.MUTED,
+                font=("Segoe UI", 9),
+            ).pack(anchor="w", padx=4, pady=4)
+            return
+
+        is_custom = self._var_ha_mode.get() == "custom"
+        cb_state = "normal" if is_custom else "disabled"
+        for dev in devices:
+            dev_id = str(dev.get("id") or "")
+            dev_name = str(dev.get("name") or dev_id)
+            for led in dev.get("leds") or []:
+                idx = int(led.get("index", 0))
+                zkey = f"{dev_id}:{idx}"
+                var = tk.BooleanVar(value=(zkey not in hidden))
+                self._zone_vars[zkey] = var
+                tk.Checkbutton(
+                    self._zones_inner,
+                    text=f"{dev_name} — {led.get('name', f'LED {idx}')}  [{zkey}]",
+                    variable=var,
+                    state=cb_state,
+                    bg="#141824",
+                    fg=self.FG,
+                    disabledforeground="#667085",
+                    selectcolor="#232a3c",
+                    activebackground="#141824",
+                    activeforeground=self.FG,
+                    font=("Segoe UI", 9),
+                ).pack(anchor="w", pady=1)
+
     def _refresh_all(self) -> None:
         if self._win is None or not self._win.winfo_exists():
             return
@@ -1331,6 +1685,24 @@ class SettingsWindow:
         self._var_enabled.set(cfg.enabled)
         self._var_require_auth.set(cfg.require_auth)
         self._var_startup.set(is_start_with_windows_enabled())
+        self._var_ha_mode.set(cfg.ha_exposure_mode)
+        self._var_expose_speed.set(cfg.expose_speed_controls)
+        self._var_expose_settings.set(cfg.expose_msi_settings)
+        self._var_expose_diag.set(cfg.expose_diagnostics)
+        self._var_all_sync_name.set(cfg.all_sync_name)
+        self._var_sync_ram.set(cfg.sync_ram_with_motherboard)
+        self._var_wake.set(cfg.restore_on_wake)
+        self._var_shutdown_off.set(cfg.turn_off_on_shutdown)
+        self._var_ram_scale.set(cfg.ram_brightness_scale)
+        self._ram_scale_lbl.configure(text=f"{cfg.ram_brightness_scale}%")
+        self._var_startup_action.set(cfg.startup_action)
+        self._var_startup_bright.set(cfg.startup_brightness_pct)
+        self._startup_rgb = list(cfg.startup_color or [255, 110, 84])
+        self._update_startup_swatch()
+        self._var_openrgb_host.set(cfg.openrgb_host)
+        self._var_openrgb_port.set(str(cfg.openrgb_port))
+        self._var_openrgb_only_msi.set(cfg.openrgb_only_msi)
+        self._var_log_level.set(cfg.log_level)
 
         summary = self._controller.status_summary
         color = self.OK if self._controller.is_running else (self.MUTED if not cfg.enabled else self.ACCENT)
@@ -1339,10 +1711,16 @@ class SettingsWindow:
         ip = _get_local_ip()
         mode_tag = "Windows Service (LocalSystem · No Admin Needed)" if self._controller.is_remote_service else "Standalone User App"
         devices_text = self._controller.get_device_summary()
+        exposure_tag = {
+            "all_sync_only": "All Sync Only (Single Light)",
+            "group_only": "Group Controls Only",
+            "custom": "Custom Zone Selection",
+        }.get(cfg.ha_exposure_mode, "All Devices & Zones")
         self._ha_info_lbl.configure(
-            text=f"Home Assistant Host: {ip}   Port: {cfg.port}\nMode: {mode_tag}\nDevices: {devices_text}"
+            text=f"Home Assistant Host: {ip}   Port: {cfg.port}\nMode: {mode_tag}\nHA Entities: {exposure_tag}\nDevices: {devices_text}"
         )
 
+        self._refresh_custom_zones()
         self._refresh_keys_tree()
         self._refresh_msi_tab()
 
@@ -1392,7 +1770,7 @@ class SettingsWindow:
             if not item.get("writable"):
                 cb.state(["disabled"])
             cb.pack(anchor="w")
-            ttk.Label(row, text=item["description"], style="Muted.TLabel", wraplength=600).pack(
+            ttk.Label(row, text=item["description"], style="Muted.TLabel", wraplength=640).pack(
                 anchor="w", padx=(24, 0)
             )
 
@@ -1413,25 +1791,51 @@ class SettingsWindow:
         self._tray.update_icon()
         self._refresh_all()
 
-    def _save_general(self) -> None:
+    def _save_all_settings(self) -> None:
         try:
             port = int(self._var_port.get().strip())
             if not (1 <= port <= 65535):
-                raise ValueError("Port must be between 1 and 65535")
+                raise ValueError("HTTP port must be between 1 and 65535")
+            orgb_port = int(self._var_openrgb_port.get().strip())
+            if not (1 <= orgb_port <= 65535):
+                raise ValueError("OpenRGB port must be between 1 and 65535")
         except ValueError as err:
             messagebox.showerror("Invalid Port", str(err), parent=self._win)
             return
 
         cfg = self._controller.config
+        prev_mode = cfg.ha_exposure_mode
+        prev_speed = cfg.expose_speed_controls
+        prev_settings = cfg.expose_msi_settings
+        prev_diag = cfg.expose_diagnostics
+        prev_hidden = list(cfg.hidden_zones)
+
         cfg.enabled = bool(self._var_enabled.get())
         cfg.host = self._var_host.get().strip() or "0.0.0.0"
         cfg.port = port
         cfg.backend = self._var_backend.get().strip() or "auto"
         cfg.restore_on_wake = bool(self._var_wake.get())
         cfg.sync_ram_with_motherboard = bool(self._var_sync_ram.get())
+        cfg.turn_off_on_shutdown = bool(self._var_shutdown_off.get())
+        cfg.ram_brightness_scale = max(10, min(100, int(round(float(self._var_ram_scale.get())))))
+        cfg.startup_action = self._var_startup_action.get().strip().lower() or "keep"
+        cfg.startup_color = list(self._startup_rgb)
+        cfg.startup_brightness_pct = max(10, min(100, int(self._var_startup_bright.get())))
         cfg.hid_persist_flash = bool(self._var_flash.get())
         cfg.zeroconf = bool(self._var_zeroconf.get())
         cfg.start_with_windows = bool(self._var_startup.get())
+        cfg.openrgb_host = self._var_openrgb_host.get().strip() or "127.0.0.1"
+        cfg.openrgb_port = orgb_port
+        cfg.openrgb_only_msi = bool(self._var_openrgb_only_msi.get())
+        cfg.log_level = self._var_log_level.get().strip().upper() or "INFO"
+
+        cfg.ha_exposure_mode = self._var_ha_mode.get().strip().lower() or "all"
+        cfg.expose_speed_controls = bool(self._var_expose_speed.get())
+        cfg.expose_msi_settings = bool(self._var_expose_settings.get())
+        cfg.expose_diagnostics = bool(self._var_expose_diag.get())
+        cfg.all_sync_name = self._var_all_sync_name.get().strip() or "All Sync"
+        if self._zone_vars:
+            cfg.hidden_zones = sorted(zkey for zkey, var in self._zone_vars.items() if not var.get())
 
         try:
             set_start_with_windows(cfg.start_with_windows)
@@ -1445,6 +1849,21 @@ class SettingsWindow:
                 self._controller.last_error or "Unable to start bridge.",
                 parent=self._win,
             )
+        else:
+            exposure_changed = (
+                cfg.ha_exposure_mode != prev_mode
+                or cfg.expose_speed_controls != prev_speed
+                or cfg.expose_msi_settings != prev_settings
+                or cfg.expose_diagnostics != prev_diag
+                or cfg.hidden_zones != prev_hidden
+            )
+            if exposure_changed:
+                self._tray.show_balloon(
+                    "Home Assistant Entities Updated",
+                    "Settings saved! Reload MSI Mystic Light in Home Assistant to update entities.",
+                )
+            else:
+                self._tray.show_balloon("Settings Saved", "Bridge configuration applied.")
         self._tray.update_icon()
         self._refresh_all()
 

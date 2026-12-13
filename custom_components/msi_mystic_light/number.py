@@ -90,7 +90,9 @@ class MysticLightSpeedNumber(CoordinatorEntity[MysticLightCoordinator], NumberEn
         except MysticLightApiError as err:
             raise HomeAssistantError(str(err)) from err
 
-        if "led" in resp:
+        if isinstance(resp.get("devices"), list):
+            self.coordinator.update_cached_devices(resp["devices"])
+        elif "led" in resp:
             self.coordinator.update_cached_led(self._device_id, resp["led"])
         else:
-            await self.coordinator.async_request_refresh()
+            await self.coordinator.async_refresh()

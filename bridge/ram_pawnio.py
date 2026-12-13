@@ -158,6 +158,10 @@ class _SmbusTransport:
     def write_rgb_block(self, address: int, reg: int, r: int, g: int, b: int) -> bool:
         raise NotImplementedError
 
+    def batch(self, fn: Any) -> Any:
+        """Execute multiple SMBus ops under a single bus lock where supported."""
+        return fn()
+
 
 class _PawnIoPiix4Transport(_SmbusTransport):
     """AMD PIIX4 SMBus transport backed by official PawnIO 2.x + SmbusPIIX4.bin."""
@@ -167,6 +171,7 @@ class _PawnIoPiix4Transport(_SmbusTransport):
         self._handle: int | None = None
         self._mutex: int | None = None
         self._lock = threading.RLock()
+        self._smbus_lock_depth = 0
 
     def _call(self, name: bytes, inputs: list[int], expected_out: int) -> list[int] | None:
         assert self._lib is not None and self._handle is not None
@@ -195,6 +200,8 @@ class _PawnIoPiix4Transport(_SmbusTransport):
         kernel32.ReleaseMutex.restype = wintypes.BOOL
 
         with self._lock:
+            if self._smbus_lock_depth > 0:
+                return fn()
             wait = kernel32.WaitForSingleObject(self._mutex, 300)
             if wait not in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
                 raise BackendError("SMBus mutex busy or timed out")
@@ -202,14 +209,19 @@ class _PawnIoPiix4Transport(_SmbusTransport):
                 prev = self._call(b"ioctl_piix4_port_sel", [0], 1)
                 if prev is None:
                     raise BackendError("PawnIO ioctl_piix4_port_sel(0) failed")
+                self._smbus_lock_depth += 1
                 try:
                     return fn()
                 finally:
+                    self._smbus_lock_depth -= 1
                     # Restore previous PIIX4 SMBus port selection
                     if self._call(b"ioctl_piix4_port_sel", [prev[0]], 1) is None:
                         self._call(b"ioctl_piix4_port_sel", [prev[0]], 1)
             finally:
                 kernel32.ReleaseMutex(self._mutex)
+
+    def batch(self, fn: Any) -> Any:
+        return self._with_smbus_lock(fn)
 
     def open(self) -> None:
         self.close()
@@ -375,9 +387,14 @@ class PawnIoRamBackend(MysticLightBackend):
 
     backend_name = "pawnio_ram"
 
-    def __init__(self, transport: _SmbusTransport | None = None) -> None:
+    def __init__(
+        self,
+        transport: _SmbusTransport | None = None,
+        brightness_scale_provider: Any = None,
+    ) -> None:
         super().__init__()
         self._transport = transport or _PawnIoPiix4Transport()
+        self._brightness_scale_provider = brightness_scale_provider or (lambda: 100)
         self._lock = threading.RLock()
         self._sticks: list[_RamStickState] = []
 
@@ -482,43 +499,50 @@ class PawnIoRamBackend(MysticLightBackend):
             return self._build_devices()
 
     def _write_stick_hardware(self, stick: _RamStickState) -> None:
-        scale = max(0.0, min(1.0, stick.brightness / 5.0))
-        if not stick.is_on or stick.style.strip().lower() in OFF_STYLE_NAMES:
-            r, g, b = 0, 0, 0
-            if not self._transport.write_reg(stick.address, ENE_REG_DIRECT, 1):
-                raise BackendError(f"Failed to set direct mode on RAM 0x{stick.address:02X}")
-            self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
-            for led in range(stick.led_count):
-                if not self._transport.write_rgb_block(
-                    stick.address, ENE_REG_COLORS_DIRECT + 3 * led, r, g, b
-                ):
-                    raise BackendError(f"Failed to write LED {led} on RAM 0x{stick.address:02X}")
-            return
+        def _do_write() -> None:
+            try:
+                ram_scale_pct = max(10, min(100, int(self._brightness_scale_provider())))
+            except Exception:
+                ram_scale_pct = 100
+            scale = max(0.0, min(1.0, (stick.brightness / 5.0) * (ram_scale_pct / 100.0)))
+            if not stick.is_on or stick.style.strip().lower() in OFF_STYLE_NAMES:
+                r, g, b = 0, 0, 0
+                if not self._transport.write_reg(stick.address, ENE_REG_DIRECT, 1):
+                    raise BackendError(f"Failed to set direct mode on RAM 0x{stick.address:02X}")
+                self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
+                for led in range(stick.led_count):
+                    if not self._transport.write_rgb_block(
+                        stick.address, ENE_REG_COLORS_DIRECT + 3 * led, r, g, b
+                    ):
+                        raise BackendError(f"Failed to write LED {led} on RAM 0x{stick.address:02X}")
+                return
 
-        r = round(stick.rgb[0] * scale)
-        g = round(stick.rgb[1] * scale)
-        b = round(stick.rgb[2] * scale)
+            r = round(stick.rgb[0] * scale)
+            g = round(stick.rgb[1] * scale)
+            b = round(stick.rgb[2] * scale)
 
-        if stick.style == "Steady":
-            if not self._transport.write_reg(stick.address, ENE_REG_DIRECT, 1):
-                raise BackendError(f"Failed to set direct mode on RAM 0x{stick.address:02X}")
-            self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
-            for led in range(stick.led_count):
-                if not self._transport.write_rgb_block(
-                    stick.address, ENE_REG_COLORS_DIRECT + 3 * led, r, g, b
-                ):
-                    raise BackendError(f"Failed to write LED {led} on RAM 0x{stick.address:02X}")
-        else:
-            mode_id = ENE_EFFECT_MODES.get(stick.style, 1)
-            # Volatile hardware effect mode (never writes flash)
-            self._transport.write_reg(stick.address, ENE_REG_DIRECT, 0)
-            self._transport.write_reg(stick.address, ENE_REG_MODE, mode_id)
-            self._transport.write_reg(stick.address, ENE_REG_SPEED, max(0, min(4, stick.speed)))
-            for led in range(stick.led_count):
-                self._transport.write_rgb_block(
-                    stick.address, ENE_REG_COLORS_EFFECT + 3 * led, r, g, b
-                )
-            self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
+            if stick.style == "Steady":
+                if not self._transport.write_reg(stick.address, ENE_REG_DIRECT, 1):
+                    raise BackendError(f"Failed to set direct mode on RAM 0x{stick.address:02X}")
+                self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
+                for led in range(stick.led_count):
+                    if not self._transport.write_rgb_block(
+                        stick.address, ENE_REG_COLORS_DIRECT + 3 * led, r, g, b
+                    ):
+                        raise BackendError(f"Failed to write LED {led} on RAM 0x{stick.address:02X}")
+            else:
+                mode_id = ENE_EFFECT_MODES.get(stick.style, 1)
+                # Volatile hardware effect mode (never writes flash)
+                self._transport.write_reg(stick.address, ENE_REG_DIRECT, 0)
+                self._transport.write_reg(stick.address, ENE_REG_MODE, mode_id)
+                self._transport.write_reg(stick.address, ENE_REG_SPEED, max(0, min(4, stick.speed)))
+                for led in range(stick.led_count):
+                    self._transport.write_rgb_block(
+                        stick.address, ENE_REG_COLORS_EFFECT + 3 * led, r, g, b
+                    )
+                self._transport.write_reg(stick.address, ENE_REG_APPLY, 1)
+
+        self._transport.batch(_do_write)
 
     def _apply_to_stick(
         self,

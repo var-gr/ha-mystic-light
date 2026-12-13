@@ -141,6 +141,9 @@ class _ServiceControlHandler(BaseHTTPRequestHandler):
                     or new_cfg.backend != ctrl.config.backend
                     or new_cfg.hid_persist_flash != ctrl.config.hid_persist_flash
                     or new_cfg.zeroconf != ctrl.config.zeroconf
+                    or new_cfg.openrgb_host != ctrl.config.openrgb_host
+                    or new_cfg.openrgb_port != ctrl.config.openrgb_port
+                    or new_cfg.openrgb_only_msi != ctrl.config.openrgb_only_msi
                 )
                 ctrl.config = new_cfg
                 ctrl.settings_manager.set_setting("restore_on_wake", new_cfg.restore_on_wake)
@@ -155,6 +158,8 @@ class _ServiceControlHandler(BaseHTTPRequestHandler):
                         ctrl.stop()
                 else:
                     ctrl.sync_tokens()
+                    if hasattr(ctrl, "sync_runtime_options"):
+                        ctrl.sync_runtime_options()
                 self._send_json(HTTPStatus.OK, self._status_payload())
                 return
 
@@ -324,6 +329,7 @@ def run_windows_service(
     advapi32.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
 
     stop_event = threading.Event()
+    shutdown_flag = [False]
     status_handle_ref: list[int] = [0]
 
     def set_status(state: int, exit_code: int = 0, wait_hint: int = 0) -> None:
@@ -343,6 +349,8 @@ def run_windows_service(
     def ctrl_handler(control: int, _event_type: int, _event_data: int, _ctx: int) -> int:
         if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
             _LOGGER.info("Windows Service received stop/shutdown control (%d)", control)
+            if control == SERVICE_CONTROL_SHUTDOWN:
+                shutdown_flag[0] = True
             set_status(SERVICE_STOP_PENDING, wait_hint=5000)
             stop_event.set()
             return 0
@@ -389,6 +397,12 @@ def run_windows_service(
             set_status(SERVICE_STOPPED, exit_code=1)
             return
         finally:
+            if shutdown_flag[0] and getattr(controller.config, "turn_off_on_shutdown", False):
+                try:
+                    _LOGGER.info("Turning off LEDs on Windows shutdown (turn_off_on_shutdown=True)")
+                    controller.quick_set_all(state="off")
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Failed to turn off LEDs on shutdown: %s", err)
             controller.stop()
             if control_server is not None:
                 try:

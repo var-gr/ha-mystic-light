@@ -101,6 +101,21 @@ class MysticLightCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return led
         return None
 
+    @property
+    def expose_diagnostics(self) -> bool:
+        """Return whether diagnostic entities (button/sensor) should be exposed."""
+        if not self.data:
+            return True
+        return bool(self.data.get("expose_diagnostics", True))
+
+    def update_cached_devices(self, devices: list[dict[str, Any]]) -> None:
+        """Replace the cached devices list and immediately notify all entity listeners."""
+        if not self.data:
+            return
+        updated = dict(self.data)
+        updated["devices"] = list(devices)
+        self.async_set_updated_data(updated)
+
     def update_cached_led(self, device_id: str, updated_led: dict[str, Any]) -> None:
         """Optimistically update a single LED in coordinator data and notify listeners."""
         if not self.data:

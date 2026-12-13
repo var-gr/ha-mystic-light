@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+### Added
+- **Home Assistant Entity Exposure Customization** (new **Home Assistant** tab in Windows Tray Settings):
+  - **All Sync Only (Single Light)** mode — exposes only the single motherboard `All Sync` light entity to Home Assistant while still automatically syncing DDR5 RGB RAM behind the scenes.
+  - **Group Controls Only** mode (`All Sync` + `All RAM`) and **Custom Selection** checklist to hide individual unused motherboard headers or RAM sticks.
+  - Optional toggles to hide/show **Effect Speed sliders**, **MSI Center & Bridge Settings switches**, and **Diagnostic entities**, plus a one-click **Single-Entity Preset** and custom **All Sync** display name.
+  - Automatic stale entity & empty device cleanup in Home Assistant on integration reload.
+- **Expanded Lighting & Hardware Settings** (new **Lighting** tab in Windows Tray Settings):
+  - **DDR5 RAM Brightness Scale (10–100%)** slider to balance bright RAM modules against motherboard ARGB headers.
+  - **On Bridge Startup** lighting action (`keep`, `off`, or `color` with color picker & brightness).
+  - **Turn Off LEDs on Windows Shutdown** toggle for the Windows Service.
+  - Live **Pick Live Color** & **Turn Lights Off** controls, configurable **OpenRGB SDK** host/port/filter, configurable **Log Level**, and **Open Config / Logs Folder** button.
+
+### Fixed
+- **Instant Home Assistant status updates on `All Sync` & `All RAM`:** Fixed a multi-second UI lag when toggling `All Sync` off or on in Home Assistant (previously caused by skipping immediate cache updates and triggering HA's 10-second `DataUpdateCoordinator` refresh debouncer). Group `POST` requests now return the updated device snapshot in one round-trip, and fallback refreshes bypass the debouncer via `async_refresh()`.
+- **Faster DDR5 RAM SMBus writes:** Batched per-stick ENE SMBus writes under a single `Global\Access_SMBUS.HTP.Method` lock and PIIX4 port switch instead of acquiring/releasing the bus lock on every individual LED register write.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

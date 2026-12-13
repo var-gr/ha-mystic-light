@@ -20,7 +20,7 @@ from msi_settings import (
 
 _LOGGER = logging.getLogger(__name__)
 
-BRIDGE_VERSION = "1.0.0"
+BRIDGE_VERSION = "1.1.0"
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
@@ -278,6 +278,7 @@ class MysticLightHTTPServer(ThreadingHTTPServer):
         token: str | None = None,
         tokens: list[str] | None = None,
         settings_manager: BaseSettingsManager | None = None,
+        exposure_options: dict[str, Any] | None = None,
     ) -> None:
         self.backend = backend
         merged_tokens: list[str] = []
@@ -292,9 +293,107 @@ class MysticLightHTTPServer(ThreadingHTTPServer):
             self.settings_manager = InMemorySettingsManager()
         else:
             self.settings_manager = WindowsMsiSettingsManager()
+        self._exposure: dict[str, Any] = self._normalize_exposure(exposure_options)
         self._last_commands: dict[tuple[str, int], dict[str, Any]] = {}
         self._last_all_command: tuple[str | None, dict[str, Any]] | None = None
         super().__init__(server_address, MysticLightRequestHandler)
+
+    @staticmethod
+    def _normalize_exposure(opts: dict[str, Any] | None) -> dict[str, Any]:
+        raw = opts or {}
+        mode = str(raw.get("ha_exposure_mode", "all")).strip().lower()
+        if mode not in ("all", "all_sync_only", "group_only", "custom"):
+            mode = "all"
+        hidden = {str(z).strip() for z in (raw.get("hidden_zones") or []) if str(z).strip()}
+        return {
+            "ha_exposure_mode": mode,
+            "hidden_zones": hidden,
+            "expose_speed_controls": bool(raw.get("expose_speed_controls", True)),
+            "expose_msi_settings": bool(raw.get("expose_msi_settings", True)),
+            "expose_diagnostics": bool(raw.get("expose_diagnostics", True)),
+            "all_sync_name": str(raw.get("all_sync_name") or "All Sync").strip() or "All Sync",
+        }
+
+    def set_exposure_options(self, opts: dict[str, Any] | None) -> None:
+        """Hot-update Home Assistant entity filtering options without restarting HTTP server."""
+        self._exposure = self._normalize_exposure(opts)
+
+    @staticmethod
+    def is_all_sync_led(device_id: str, led: dict[str, Any]) -> bool:
+        name = str(led.get("name") or "").strip().lower()
+        idx = int(led.get("index", -1))
+        if device_id == "MSI_MB":
+            return idx == 17 or name in ("all sync", "select all")
+        return False
+
+    @staticmethod
+    def is_group_led(device_id: str, led: dict[str, Any]) -> bool:
+        name = str(led.get("name") or "").strip().lower()
+        idx = int(led.get("index", -1))
+        if device_id == "MSI_MB":
+            return idx == 17 or name in ("all sync", "select all")
+        if device_id == "ENE_DRAM":
+            return idx == 0 or name == "all ram"
+        return idx == 0 or "all" in name
+
+    def format_led_dict(self, device_id: str, led_dict: dict[str, Any]) -> dict[str, Any]:
+        """Apply custom All Sync name and speed-control exposure settings to one LED dict."""
+        out = dict(led_dict)
+        if self.is_all_sync_led(device_id, out):
+            custom_name = self._exposure.get("all_sync_name")
+            if custom_name:
+                out["name"] = custom_name
+        if not self._exposure.get("expose_speed_controls", True):
+            out["max_speed"] = 0
+        return out
+
+    def filter_devices(self, devices: list[Any]) -> list[dict[str, Any]]:
+        """Filter and format device/LED list according to active Home Assistant exposure settings."""
+        mode = self._exposure.get("ha_exposure_mode", "all")
+        hidden: set[str] = self._exposure.get("hidden_zones", set())
+
+        raw_devs = [dev.to_dict() for dev in devices]
+
+        if mode == "all_sync_only":
+            # Prefer MSI_MB All Sync; fallback to first device's primary/all LED
+            mb_dev = next((d for d in raw_devs if d.get("id") == "MSI_MB"), None)
+            if mb_dev is not None:
+                leds = mb_dev.get("leds") or []
+                picked = [l for l in leds if self.is_all_sync_led("MSI_MB", l)]
+                if not picked and leds:
+                    picked = [leds[0]]
+                if picked:
+                    out_dev = dict(mb_dev)
+                    out_dev["leds"] = [self.format_led_dict("MSI_MB", picked[0])]
+                    return [out_dev]
+            if raw_devs:
+                first = dict(raw_devs[0])
+                leds = first.get("leds") or []
+                if leds:
+                    dev_id = str(first.get("id") or "")
+                    first["leds"] = [self.format_led_dict(dev_id, leds[0])]
+                    return [first]
+            return []
+
+        result: list[dict[str, Any]] = []
+        for dev in raw_devs:
+            dev_id = str(dev.get("id") or "")
+            leds = dev.get("leds") or []
+            if mode == "group_only":
+                kept = [l for l in leds if self.is_group_led(dev_id, l)]
+                if not kept and leds:
+                    kept = [leds[0]]
+            elif mode == "custom":
+                kept = [l for l in leds if f"{dev_id}:{l.get('index')}" not in hidden]
+            else:
+                kept = list(leds)
+
+            if not kept:
+                continue
+            out_dev = dict(dev)
+            out_dev["leds"] = [self.format_led_dict(dev_id, l) for l in kept]
+            result.append(out_dev)
+        return result
 
     @property
     def token(self) -> str | None:
@@ -398,6 +497,12 @@ class MysticLightRequestHandler(BaseHTTPRequestHandler):
 
     def _state_payload(self, devices: list[Any]) -> dict[str, Any]:
         backend = self.server.backend
+        exp = self.server._exposure
+        settings = (
+            self.server.settings_manager.get_settings()
+            if exp.get("expose_msi_settings", True)
+            else []
+        )
         return {
             "ok": True,
             "bridge_version": BRIDGE_VERSION,
@@ -405,8 +510,10 @@ class MysticLightRequestHandler(BaseHTTPRequestHandler):
             "hostname": backend.hostname,
             "board_model": backend.board_model,
             "unique_id": backend.unique_id,
-            "devices": [dev.to_dict() for dev in devices],
-            "settings": self.server.settings_manager.get_settings(),
+            "exposure_mode": exp.get("ha_exposure_mode", "all"),
+            "expose_diagnostics": bool(exp.get("expose_diagnostics", True)),
+            "devices": self.server.filter_devices(devices),
+            "settings": settings,
         }
 
     def _parse_update_kwargs(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -464,7 +571,7 @@ class MysticLightRequestHandler(BaseHTTPRequestHandler):
                 devices = backend.get_devices()
                 self._send_json(
                     HTTPStatus.OK,
-                    {"ok": True, "devices": [dev.to_dict() for dev in devices]},
+                    {"ok": True, "devices": self.server.filter_devices(devices)},
                 )
                 return
 
@@ -548,7 +655,14 @@ class MysticLightRequestHandler(BaseHTTPRequestHandler):
                 kwargs = self._parse_update_kwargs(body)
                 led = backend.set_led(device_id, led_index, **kwargs)
                 self.server.record_led_command(device_id, led_index, kwargs)
-                self._send_json(HTTPStatus.OK, {"ok": True, "led": led.to_dict()})
+                raw_led = led.to_dict()
+                formatted_led = self.server.format_led_dict(device_id, raw_led)
+                resp_payload: dict[str, Any] = {"ok": True, "led": formatted_led}
+                # Return the full filtered device list on group/sync zones (All Sync, All RAM)
+                # so Home Assistant updates every synced entity in one instant round-trip.
+                if self.server.is_group_led(device_id, raw_led):
+                    resp_payload["devices"] = self.server.filter_devices(backend.get_devices())
+                self._send_json(HTTPStatus.OK, resp_payload)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})

@@ -95,6 +95,20 @@ class BridgeConfig:
     start_with_windows: bool = False
     control_port: int = 7421
     control_token: str = field(default_factory=lambda: f"ctl_{secrets.token_urlsafe(24)}")
+    # Home Assistant entity exposure & naming customization
+    ha_exposure_mode: str = "all"  # "all", "all_sync_only", "group_only", "custom"
+    hidden_zones: list[str] = field(default_factory=list)  # ["MSI_MB:9", "ENE_DRAM:1", ...]
+    expose_speed_controls: bool = True
+    expose_msi_settings: bool = True
+    expose_diagnostics: bool = True
+    all_sync_name: str = "All Sync"
+    # Lighting behavior & hardware tuning
+    turn_off_on_shutdown: bool = False
+    ram_brightness_scale: int = 100  # 10..100 %
+    startup_action: str = "keep"  # "keep", "off", "color"
+    startup_color: list[int] = field(default_factory=lambda: [255, 110, 84])
+    startup_brightness_pct: int = 100  # 10..100 %
+    log_level: str = "INFO"  # "INFO", "DEBUG"
 
     def active_tokens(self) -> list[str]:
         """Return valid API keys if auth is enabled, else empty list."""
@@ -142,6 +156,40 @@ class BridgeConfig:
                         created_at=str(item.get("created_at") or _utc_now_iso()),
                     )
                 )
+        raw_mode = str(data.get("ha_exposure_mode", "all")).strip().lower()
+        if raw_mode not in ("all", "all_sync_only", "group_only", "custom"):
+            raw_mode = "all"
+
+        raw_hidden = data.get("hidden_zones") or []
+        hidden_zones = [str(z).strip() for z in raw_hidden if str(z).strip()]
+
+        raw_startup_action = str(data.get("startup_action", "keep")).strip().lower()
+        if raw_startup_action not in ("keep", "off", "color"):
+            raw_startup_action = "keep"
+
+        raw_color = data.get("startup_color")
+        if isinstance(raw_color, (list, tuple)) and len(raw_color) == 3:
+            try:
+                startup_color = [max(0, min(255, int(c))) for c in raw_color]
+            except (TypeError, ValueError):
+                startup_color = [255, 110, 84]
+        else:
+            startup_color = [255, 110, 84]
+
+        try:
+            ram_scale = max(10, min(100, int(data.get("ram_brightness_scale", 100))))
+        except (TypeError, ValueError):
+            ram_scale = 100
+
+        try:
+            startup_bright = max(10, min(100, int(data.get("startup_brightness_pct", 100))))
+        except (TypeError, ValueError):
+            startup_bright = 100
+
+        raw_log_level = str(data.get("log_level", "INFO")).strip().upper()
+        if raw_log_level not in ("INFO", "DEBUG", "WARNING"):
+            raw_log_level = "INFO"
+
         return cls(
             enabled=bool(data.get("enabled", True)),
             host=str(data.get("host", "0.0.0.0")),
@@ -159,6 +207,18 @@ class BridgeConfig:
             start_with_windows=bool(data.get("start_with_windows", False)),
             control_port=int(data.get("control_port", 7421)),
             control_token=str(data.get("control_token") or f"ctl_{secrets.token_urlsafe(24)}"),
+            ha_exposure_mode=raw_mode,
+            hidden_zones=hidden_zones,
+            expose_speed_controls=bool(data.get("expose_speed_controls", True)),
+            expose_msi_settings=bool(data.get("expose_msi_settings", True)),
+            expose_diagnostics=bool(data.get("expose_diagnostics", True)),
+            all_sync_name=str(data.get("all_sync_name") or "All Sync").strip() or "All Sync",
+            turn_off_on_shutdown=bool(data.get("turn_off_on_shutdown", False)),
+            ram_brightness_scale=ram_scale,
+            startup_action=raw_startup_action,
+            startup_color=startup_color,
+            startup_brightness_pct=startup_bright,
+            log_level=raw_log_level,
         )
 
 

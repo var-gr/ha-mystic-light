@@ -21,6 +21,8 @@ async def async_setup_entry(
 ) -> None:
     """Set up bridge diagnostic buttons."""
     coordinator = entry.runtime_data
+    if not coordinator.expose_diagnostics:
+        return
     async_add_entities([MysticLightRefreshButton(coordinator)])
 
 
