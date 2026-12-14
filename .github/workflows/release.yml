@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -58,21 +60,97 @@ jobs:
         shell: pwsh
         run: .\installer\build_installer.ps1 -Version "${{ steps.version.outputs.version }}"
 
+      - name: Build release notes from CHANGELOG.md and git diff
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $tag = "${{ steps.version.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+
+          # 1. Extract the matching version section from CHANGELOG.md
+          $changelogSection = ""
+          if (Test-Path "CHANGELOG.md") {
+            $lines = Get-Content "CHANGELOG.md"
+            $inSection = $false
+            $buf = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $lines) {
+              if ($line -match "^## \[$([regex]::Escape($ver))\]") {
+                $inSection = $true
+                continue
+              }
+              if ($inSection -and ($line -match "^## \[" -or $line -match "^\[.+\]:\s+https?://")) {
+                break
+              }
+              if ($inSection) {
+                $buf.Add($line)
+              }
+            }
+            $changelogSection = ($buf -join "`n").Trim()
+          }
+
+          # 2. Find previous tag and build commit list + compare link
+          $prevTag = ""
+          try {
+            $allTags = @(git tag --sort=-v:refname | Where-Object { $_ -ne $tag -and $_ -match '^v\d+\.\d+\.\d+' })
+            if ($allTags.Count -gt 0) {
+              # Prefer the nearest reachable ancestor tag if present
+              $anc = (git describe --tags --abbrev=0 "${tag}^" 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $anc) {
+                $prevTag = $anc.Trim()
+              } else {
+                $prevTag = $allTags[0].Trim()
+              }
+            }
+          } catch {}
+
+          $commitsBlock = ""
+          $compareLine = ""
+          if ($prevTag) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "${prevTag}..HEAD")
+            if ($commits.Count -gt 0) {
+              $commitsBlock = "### Commits since ``$prevTag```n" + ($commits -join "`n")
+            }
+            $compareLine = "**Full Changelog**: https://github.com/$repo/compare/$prevTag...$tag"
+          } else {
+            $compareLine = "**Full Changelog**: https://github.com/$repo/commits/$tag"
+          }
+
+          $notes = New-Object System.Collections.Generic.List[string]
+          if ($changelogSection) {
+            $notes.Add("## What's Changed in $tag")
+            $notes.Add("")
+            $notes.Add($changelogSection)
+            $notes.Add("")
+          }
+          if ($commitsBlock) {
+            $notes.Add($commitsBlock)
+            $notes.Add("")
+          }
+          $notes.Add("## Downloads")
+          $notes.Add("- **``MSI-Mystic-Light-Bridge-Setup-$tag.exe``** *(Recommended)* — One-click Windows installer. Installs the ``MSIMysticLightBridge`` Windows Service (``LocalSystem``), Windows Firewall rule (TCP ``7420``), optional signed PawnIO 2.x driver (for direct DDR5/DDR4 RGB RAM sync), and the non-admin System Tray app.")
+          $notes.Add("- **``MSI-Mystic-Light-Bridge.exe``** — Standalone single-file executable (portable tray app / ``--service`` host).")
+          $notes.Add("- **``MSI-Mystic-Light-Bridge-Portable-$tag.zip``** — Portable archive with the standalone EXE and PowerShell service installer script.")
+          $notes.Add("- **``SHA256SUMS.txt``** — SHA-256 verification checksums for all release files.")
+          $notes.Add("")
+          $notes.Add("## Home Assistant Integration")
+          $notes.Add("Install or update via **HACS → Integrations → Custom Repositories** (``https://github.com/$repo``) or copy ``custom_components/msi_mystic_light`` to ``/config/custom_components/``.")
+          $notes.Add("")
+          $notes.Add($compareLine)
+
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "release_notes.md"),
+            ($notes -join "`n"),
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Get-Content "release_notes.md"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "MSI Mystic Light for Home Assistant ${{ steps.version.outputs.tag }}"
-          generate_release_notes: true
-          body: |
-            ## Downloads
-            - **`MSI-Mystic-Light-Bridge-Setup-${{ steps.version.outputs.tag }}.exe`** *(Recommended)* — One-click Windows installer. Installs the `MSIMysticLightBridge` Windows Service (`LocalSystem`), Windows Firewall rule (TCP `7420`), optional signed PawnIO 2.x driver (for direct DDR5/DDR4 RGB RAM sync), and the non-admin System Tray app.
-            - **`MSI-Mystic-Light-Bridge.exe`** — Standalone single-file executable (portable tray app / `--service` host).
-            - **`MSI-Mystic-Light-Bridge-Portable-${{ steps.version.outputs.tag }}.zip`** — Portable archive with the standalone EXE and PowerShell service installer script.
-            - **`SHA256SUMS.txt`** — SHA-256 verification checksums for all release files.
-
-            ## Home Assistant Integration
-            Install via **HACS → Integrations → Custom Repositories** (`https://github.com/var-gr/ha-mystic-light`) or copy `custom_components/msi_mystic_light` to `/config/custom_components/`.
+          generate_release_notes: false
+          body_path: release_notes.md
           files: |
             release/MSI-Mystic-Light-Bridge-Setup-*.exe
             release/MSI-Mystic-Light-Bridge.exe

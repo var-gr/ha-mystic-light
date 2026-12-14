@@ -55,3 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Native `LocalSystem` Windows Service (`--service`) paired with a non-admin System Tray UI (`MSI-Mystic-Light-Bridge.exe`) supporting one-click **Disable / MSI Center Only Mode**, multi-API-key management (`mlk_...`, required by default), quick color presets, and built-in web dashboard.
 - **Windows Setup Installer & Automated Releases (`installer/`, `.github/workflows/release.yml`)**:
   - Inno Setup installer (`MSI-Mystic-Light-Bridge-Setup-v1.0.0.exe`) with Windows Service registration, Firewall rule, optional PawnIO driver installation, and clean Windows Apps uninstaller.
+
+[1.2.0]: https://github.com/var-gr/ha-mystic-light/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/var-gr/ha-mystic-light/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/var-gr/ha-mystic-light/releases/tag/v1.0.0
