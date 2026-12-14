@@ -20,6 +20,7 @@ import logging
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
 
 from models import (
@@ -430,13 +431,20 @@ class PawnIoRamBackend(MysticLightBackend):
         with self._lock:
             self._transport.open()
             sticks: list[_RamStickState] = []
-            for addr in ENE_SCAN_ADDRESSES:
-                try:
-                    stick = self._probe_stick(addr)
-                except Exception:
-                    continue
-                if stick is not None:
-                    sticks.append(stick)
+            # Retry briefly during early Windows boot in case SMBus/LEDKeeper2 holds the bus
+            for attempt in range(3):
+                sticks = []
+                for addr in ENE_SCAN_ADDRESSES:
+                    try:
+                        stick = self._probe_stick(addr)
+                    except Exception:
+                        continue
+                    if stick is not None:
+                        sticks.append(stick)
+                if sticks:
+                    break
+                if attempt < 2:
+                    time.sleep(0.5)
             if not sticks:
                 self._transport.close()
                 raise BackendError("No ENE RGB DDR5/DDR4 RAM modules found on SMBus 0x70-0x77")

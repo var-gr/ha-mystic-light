@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- **Native Windows Screen-Off & Sleep Power Handling (`win_service.py`, `msi_settings.py`, `server.py`):**
+  - Windows Service now accepts `SERVICE_ACCEPT_POWEREVENT` and registers `RegisterPowerSettingNotification` for `GUID_CONSOLE_DISPLAY_STATE` and `GUID_MONITOR_POWER_ON` directly on its native SCM handle (works reliably in Session 0 where hidden windows cannot receive monitor events).
+  - Standalone tray mode also registers `GUID_CONSOLE_DISPLAY_STATE` / `GUID_MONITOR_POWER_ON`.
+  - New **Turn Off LEDs on Screen Off** setting (`turn_off_on_screen_off`, enabled by default in both the Tray **Lighting** tab and Home Assistant switches): cleanly blanks both Motherboard **and** DDR5 RAM when your display turns off, preserves manually-off state (never wakes lights you deliberately turned off), guards against `LEDKeeper2` racing monitor-off/wake, and restores exact lighting immediately on display wake (+2.5s safety re-sync).
+- **Persisted Last Lighting State (`restore_last` startup action):**
+  - Automatically saves the last Home Assistant / Tray lighting state to `last_state.json`, enabling a new `restore_last` option under **Lighting → On Bridge Startup**.
+
+### Fixed
+- **DDR5 RAM mismatch on Windows startup:**
+  - `CompositeBackend.sync_secondary_from_motherboard()` now automatically mirrors the motherboard's `All Sync` lighting to DDR5 RAM immediately on startup (even when `startup_action` is `keep`), followed by delayed boot-settle sync passes (`+5s` and `+15s`, auto-canceled if Home Assistant or the user sends a command) so late-starting `Mystic_Light_Service` / `LEDKeeper2` cannot leave RAM out of sync after boot.
+  - Added early-boot SMBus retry backoff in `PawnIoRamBackend.initialize()` so cold-boot SMBus contention never skips RAM detection.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

@@ -103,9 +103,10 @@ class BridgeConfig:
     expose_diagnostics: bool = True
     all_sync_name: str = "All Sync"
     # Lighting behavior & hardware tuning
+    turn_off_on_screen_off: bool = True
     turn_off_on_shutdown: bool = False
     ram_brightness_scale: int = 100  # 10..100 %
-    startup_action: str = "keep"  # "keep", "off", "color"
+    startup_action: str = "keep"  # "keep", "restore_last", "off", "color"
     startup_color: list[int] = field(default_factory=lambda: [255, 110, 84])
     startup_brightness_pct: int = 100  # 10..100 %
     log_level: str = "INFO"  # "INFO", "DEBUG"
@@ -164,7 +165,7 @@ class BridgeConfig:
         hidden_zones = [str(z).strip() for z in raw_hidden if str(z).strip()]
 
         raw_startup_action = str(data.get("startup_action", "keep")).strip().lower()
-        if raw_startup_action not in ("keep", "off", "color"):
+        if raw_startup_action not in ("keep", "restore_last", "off", "color"):
             raw_startup_action = "keep"
 
         raw_color = data.get("startup_color")
@@ -213,6 +214,7 @@ class BridgeConfig:
             expose_msi_settings=bool(data.get("expose_msi_settings", True)),
             expose_diagnostics=bool(data.get("expose_diagnostics", True)),
             all_sync_name=str(data.get("all_sync_name") or "All Sync").strip() or "All Sync",
+            turn_off_on_screen_off=bool(data.get("turn_off_on_screen_off", True)),
             turn_off_on_shutdown=bool(data.get("turn_off_on_shutdown", False)),
             ram_brightness_scale=ram_scale,
             startup_action=raw_startup_action,

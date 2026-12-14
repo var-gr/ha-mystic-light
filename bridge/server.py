@@ -6,7 +6,10 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+from pathlib import Path
 import secrets
+import threading
+import time
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -20,7 +23,7 @@ from msi_settings import (
 
 _LOGGER = logging.getLogger(__name__)
 
-BRIDGE_VERSION = "1.1.0"
+BRIDGE_VERSION = "1.2.0"
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
@@ -279,6 +282,7 @@ class MysticLightHTTPServer(ThreadingHTTPServer):
         tokens: list[str] | None = None,
         settings_manager: BaseSettingsManager | None = None,
         exposure_options: dict[str, Any] | None = None,
+        last_state_path: Path | None = None,
     ) -> None:
         self.backend = backend
         merged_tokens: list[str] = []
@@ -294,8 +298,15 @@ class MysticLightHTTPServer(ThreadingHTTPServer):
         else:
             self.settings_manager = WindowsMsiSettingsManager()
         self._exposure: dict[str, Any] = self._normalize_exposure(exposure_options)
+        self._last_state_path = last_state_path
+        self._power_lock = threading.RLock()
+        self._command_epoch = 0
+        self._blanked_by_screen_off = False
+        self._blank_epoch = 0
+        self._pre_blank_snapshot: list[dict[str, Any]] | None = None
         self._last_commands: dict[tuple[str, int], dict[str, Any]] = {}
         self._last_all_command: tuple[str | None, dict[str, Any]] | None = None
+        self._shutdown_event = threading.Event()
         super().__init__(server_address, MysticLightRequestHandler)
 
     @staticmethod
@@ -404,38 +415,393 @@ class MysticLightHTTPServer(ThreadingHTTPServer):
         """Hot-update accepted API keys without restarting the HTTP server."""
         self.tokens = [t for t in tokens if t]
 
+    @property
+    def command_epoch(self) -> int:
+        return self._command_epoch
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        super().shutdown()
+
+    def _serialize_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            out[k] = list(v) if isinstance(v, tuple) else v
+        return out
+
+    def _persist_last_state(self) -> None:
+        if self._last_state_path is None:
+            return
+        try:
+            payload: dict[str, Any]
+            if self._last_all_command is not None:
+                dev_id, kwargs = self._last_all_command
+                payload = {
+                    "kind": "all",
+                    "device_id": dev_id,
+                    "kwargs": self._serialize_kwargs(kwargs),
+                }
+            elif self._last_commands:
+                payload = {
+                    "kind": "leds",
+                    "commands": [
+                        {
+                            "device_id": dev_id,
+                            "led_index": led_idx,
+                            "kwargs": self._serialize_kwargs(kw),
+                        }
+                        for (dev_id, led_idx), kw in self._last_commands.items()
+                    ],
+                }
+            else:
+                return
+            self._last_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._last_state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._last_state_path)
+        except OSError as err:
+            _LOGGER.debug("Could not persist last_state.json: %s", err)
+
+    def apply_persisted_last_state(self) -> bool:
+        """Load and apply last_state.json saved from a previous session."""
+        if self._last_state_path is None or not self._last_state_path.is_file():
+            return False
+        try:
+            raw = json.loads(self._last_state_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict):
+                return False
+            kind = raw.get("kind")
+            if kind == "all":
+                kw = dict(raw.get("kwargs") or {})
+                if "rgb" in kw and kw["rgb"] is not None:
+                    kw["rgb"] = normalize_rgb(kw["rgb"])
+                dev_id = raw.get("device_id")
+                self.backend.set_all(dev_id, **kw)
+                self._last_all_command = (dev_id, kw)
+                return True
+            if kind == "leds":
+                cmds = raw.get("commands") or []
+                applied = False
+                for item in cmds:
+                    kw = dict(item.get("kwargs") or {})
+                    if "rgb" in kw and kw["rgb"] is not None:
+                        kw["rgb"] = normalize_rgb(kw["rgb"])
+                    dev_id = str(item["device_id"])
+                    led_idx = int(item["led_index"])
+                    self.backend.set_led(dev_id, led_idx, **kw)
+                    self._last_commands[(dev_id, led_idx)] = kw
+                    applied = True
+                return applied
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not restore persisted lighting state: %s", err)
+        return False
+
     def record_led_command(self, device_id: str, led_index: int, kwargs: dict[str, Any]) -> None:
-        self._last_all_command = None
-        existing = self._last_commands.get((device_id, led_index), {})
-        merged = dict(existing)
-        merged.update(kwargs)
-        self._last_commands[(device_id, led_index)] = merged
+        with self._power_lock:
+            self._command_epoch += 1
+            self._blanked_by_screen_off = False
+            self._pre_blank_snapshot = None
+            self._last_all_command = None
+            existing = self._last_commands.get((device_id, led_index), {})
+            merged = dict(existing)
+            merged.update(kwargs)
+            self._last_commands[(device_id, led_index)] = merged
+            self._persist_last_state()
         if "rgb" in kwargs and led_index in (0, 17):
             self.settings_manager.sync_all_sync_color(kwargs["rgb"])
 
     def record_all_command(self, device_id: str | None, kwargs: dict[str, Any]) -> None:
-        self._last_commands.clear()
-        self._last_all_command = (device_id, dict(kwargs))
+        with self._power_lock:
+            self._command_epoch += 1
+            self._blanked_by_screen_off = False
+            self._pre_blank_snapshot = None
+            self._last_commands.clear()
+            self._last_all_command = (device_id, dict(kwargs))
+            self._persist_last_state()
         if "rgb" in kwargs:
             self.settings_manager.sync_all_sync_color(kwargs["rgb"])
+
+    def _capture_hardware_snapshot(self) -> list[dict[str, Any]] | None:
+        """Capture a minimal restore plan of currently active devices before blanking."""
+        devices = self.backend.get_devices()
+        any_on = any(led.is_on for dev in devices for led in dev.leds)
+        if not any_on:
+            return None
+
+        plan: list[dict[str, Any]] = []
+        # Check if motherboard All Sync is on and covers the board cleanly
+        mb = next((d for d in devices if d.id == "MSI_MB"), None)
+        if mb and mb.leds:
+            all_sync = next(
+                (l for l in mb.leds if l.index == 17 or l.name.strip().lower() in ("all sync", "select all")),
+                None,
+            )
+            others = [l for l in mb.leds if all_sync is None or l.index != all_sync.index]
+            all_uniform = (
+                all_sync is not None
+                and all_sync.is_on
+                and all(
+                    (l.is_on == all_sync.is_on and l.rgb == all_sync.rgb and l.style == all_sync.style)
+                    for l in others
+                )
+            )
+            if all_uniform and all_sync is not None:
+                plan.append(
+                    {
+                        "kind": "led",
+                        "device_id": "MSI_MB",
+                        "led_index": all_sync.index,
+                        "kwargs": {
+                            "state": "on",
+                            "rgb": all_sync.rgb,
+                            "style": all_sync.style,
+                            "brightness": all_sync.brightness,
+                            "speed": all_sync.speed,
+                        },
+                    }
+                )
+            else:
+                for l in mb.leds:
+                    if all_sync is not None and l.index == all_sync.index:
+                        continue
+                    if l.is_on:
+                        plan.append(
+                            {
+                                "kind": "led",
+                                "device_id": "MSI_MB",
+                                "led_index": l.index,
+                                "kwargs": {
+                                    "state": "on",
+                                    "rgb": l.rgb,
+                                    "style": l.style,
+                                    "brightness": l.brightness,
+                                    "speed": l.speed,
+                                },
+                            }
+                        )
+
+        # Always capture non-motherboard devices (e.g. DDR5 RAM) if sync_ram is off or per-stick differs
+        for dev in devices:
+            if dev.id == "MSI_MB":
+                continue
+            if not any(l.is_on for l in dev.leds):
+                continue
+            group = next((l for l in dev.leds if l.index == 0), None)
+            sticks = [l for l in dev.leds if l.index != 0]
+            sticks_uniform = (
+                group is not None
+                and group.is_on
+                and all(
+                    (l.is_on == group.is_on and l.rgb == group.rgb and l.style == group.style)
+                    for l in sticks
+                )
+            )
+            if sticks_uniform and group is not None:
+                plan.append(
+                    {
+                        "kind": "all",
+                        "device_id": dev.id,
+                        "kwargs": {
+                            "state": "on",
+                            "rgb": group.rgb,
+                            "style": group.style,
+                            "brightness": group.brightness,
+                            "speed": group.speed,
+                        },
+                    }
+                )
+            else:
+                for l in dev.leds:
+                    if l.index == 0 and sticks:
+                        continue
+                    if l.is_on:
+                        plan.append(
+                            {
+                                "kind": "led",
+                                "device_id": dev.id,
+                                "led_index": l.index,
+                                "kwargs": {
+                                    "state": "on",
+                                    "rgb": l.rgb,
+                                    "style": l.style,
+                                    "brightness": l.brightness,
+                                    "speed": l.speed,
+                                },
+                            }
+                        )
+        return plan or None
+
+    def _apply_snapshot_plan(self, plan: list[dict[str, Any]]) -> None:
+        for step in plan:
+            try:
+                if step["kind"] == "all":
+                    self.backend.set_all(step["device_id"], **step["kwargs"])
+                else:
+                    self.backend.set_led(step["device_id"], step["led_index"], **step["kwargs"])
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Restore step %s failed: %s", step, err)
+
+    def _schedule_delayed(self, delay_s: float, epoch: int, fn: Any, name: str) -> None:
+        def _worker() -> None:
+            if self._shutdown_event.wait(delay_s):
+                return
+            with self._power_lock:
+                if self._command_epoch != epoch:
+                    return
+                try:
+                    fn()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Delayed power task %s failed: %s", name, err)
+
+        threading.Thread(target=_worker, name=name, daemon=True).start()
+
+    def _last_command_wanted_on(self) -> bool:
+        """Return True if the last explicit HA/user command left lights ON."""
+        if self._last_all_command is not None:
+            _dev_id, kw = self._last_all_command
+            return str(kw.get("state", "on")).lower() != "off"
+        if self._last_commands:
+            return any(
+                str(kw.get("state", "on")).lower() != "off"
+                for kw in self._last_commands.values()
+            )
+        return False
+
+    def _build_last_command_plan(self) -> list[dict[str, Any]]:
+        if self._last_all_command is not None:
+            dev_id, kw = self._last_all_command
+            return [{"kind": "all", "device_id": dev_id, "kwargs": dict(kw)}]
+        if self._last_commands:
+            return [
+                {"kind": "led", "device_id": dev_id, "led_index": idx, "kwargs": dict(kw)}
+                for (dev_id, idx), kw in self._last_commands.items()
+            ]
+        return []
+
+    def handle_display_off(self, *, schedule_verify: bool = True) -> bool:
+        """Turn off all LEDs (Motherboard + RAM) when the monitor turns off."""
+        if not self.settings_manager.get_bridge_flag("turn_off_on_screen_off", True):
+            return False
+        with self._power_lock:
+            if self._blanked_by_screen_off:
+                return False
+            snapshot = self._capture_hardware_snapshot()
+            # Guard against MSI Center's LEDKeeper2 beating us by a few ms on monitor-off:
+            # if hardware was already partially/fully blanked while our last HA command wanted ON,
+            # use the last HA command as the restore plan so monitor wake restores HA's exact color.
+            if snapshot is None:
+                if self._last_command_wanted_on():
+                    snapshot = self._build_last_command_plan()
+                else:
+                    _LOGGER.info("Display OFF ignored — LEDs are already off")
+                    return False
+            elif self._last_command_wanted_on():
+                has_mb = any(s.get("device_id") in (None, "MSI_MB") for s in snapshot)
+                if not has_mb:
+                    snapshot = self._build_last_command_plan()
+            self._pre_blank_snapshot = snapshot
+            self._blank_epoch = self._command_epoch
+            self._blanked_by_screen_off = True
+            epoch = self._blank_epoch
+            try:
+                _LOGGER.info("Display OFF — turning off all LEDs (Motherboard + RAM)")
+                self.backend.set_all(None, state="off")
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Failed to turn off LEDs on display off: %s", err)
+                return False
+
+            if schedule_verify:
+                def _verify_off() -> None:
+                    if not self._blanked_by_screen_off:
+                        return
+                    devs = self.backend.get_devices()
+                    if any(l.is_on for d in devs for l in d.leds):
+                        _LOGGER.info("Display still OFF — re-applying off (overridden externally)")
+                        self.backend.set_all(None, state="off")
+
+                self._schedule_delayed(1.5, epoch, _verify_off, "msi-screen-off-verify")
+            return True
+
+    def handle_display_on(self, *, schedule_resync: bool = True) -> bool:
+        """Restore LEDs when the monitor wakes back up."""
+        with self._power_lock:
+            if not self._blanked_by_screen_off:
+                # Even if we didn't blank it, sync RAM to motherboard after MSI Center wakes it
+                if schedule_resync and hasattr(self.backend, "sync_secondary_from_motherboard"):
+                    epoch = self._command_epoch
+                    self._schedule_delayed(
+                        1.5,
+                        epoch,
+                        self.backend.sync_secondary_from_motherboard,
+                        "msi-display-on-ram-sync",
+                    )
+                return False
+
+            snapshot = self._pre_blank_snapshot
+            blank_epoch = self._blank_epoch
+            self._blanked_by_screen_off = False
+            self._pre_blank_snapshot = None
+
+            if self._command_epoch != blank_epoch or not snapshot:
+                _LOGGER.info("Display ON — skipping restore because HA/user changed state while blanked")
+                return False
+
+            _LOGGER.info("Display ON — restoring %d saved lighting step(s)", len(snapshot))
+            self._apply_snapshot_plan(snapshot)
+
+            if schedule_resync:
+                # Guard against MSI Center's LEDKeeper2 overwriting lights 1–2s after monitor wake
+                self._schedule_delayed(
+                    2.5,
+                    blank_epoch,
+                    lambda: self._apply_snapshot_plan(snapshot),
+                    "msi-display-on-resync",
+                )
+            return True
+
+    def handle_system_suspend(self) -> None:
+        """Turn off LEDs cleanly right before Windows enters sleep/suspend."""
+        self.handle_display_off(schedule_verify=False)
+
+    def handle_system_resume(self, *, delay_seconds: float = 2.5) -> None:
+        """Restore lights & sync RAM after Windows resumes from sleep/hibernate."""
+        with self._power_lock:
+            epoch = self._command_epoch
+
+        def _do_resume() -> None:
+            if self._blanked_by_screen_off:
+                self.handle_display_on(schedule_resync=True)
+                return
+            self.reapply_last_state()
+            if hasattr(self.backend, "sync_secondary_from_motherboard"):
+                self.backend.sync_secondary_from_motherboard()
+
+        if delay_seconds > 0:
+            self._schedule_delayed(delay_seconds, epoch, _do_resume, "msi-system-resume")
+        else:
+            with self._power_lock:
+                _do_resume()
 
     def reapply_last_state(self) -> None:
         """Re-apply the last Home Assistant lighting command (called on Windows wake)."""
         if not self.settings_manager.get_bridge_flag("restore_on_wake", True):
             return
-        try:
-            if self._last_all_command is not None:
-                dev_id, kwargs = self._last_all_command
-                _LOGGER.info("Re-applying last All-Sync state after wake: %s", kwargs)
-                self.backend.set_all(dev_id, **kwargs)
-            elif self._last_commands:
-                _LOGGER.info(
-                    "Re-applying %d zone command(s) after wake", len(self._last_commands)
-                )
-                for (dev_id, led_idx), kwargs in list(self._last_commands.items()):
-                    self.backend.set_led(dev_id, led_idx, **kwargs)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Could not re-apply lighting state after wake: %s", err)
+        with self._power_lock:
+            try:
+                if self._last_all_command is not None:
+                    dev_id, kwargs = self._last_all_command
+                    _LOGGER.info("Re-applying last All-Sync state after wake: %s", kwargs)
+                    self.backend.set_all(dev_id, **kwargs)
+                elif self._last_commands:
+                    _LOGGER.info(
+                        "Re-applying %d zone command(s) after wake", len(self._last_commands)
+                    )
+                    for (dev_id, led_idx), kwargs in list(self._last_commands.items()):
+                        self.backend.set_led(dev_id, led_idx, **kwargs)
+                elif hasattr(self.backend, "sync_secondary_from_motherboard"):
+                    self.backend.sync_secondary_from_motherboard()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Could not re-apply lighting state after wake: %s", err)
 
 
 class MysticLightRequestHandler(BaseHTTPRequestHandler):

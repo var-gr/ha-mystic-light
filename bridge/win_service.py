@@ -26,10 +26,22 @@ from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import unquote, urlparse
+import uuid
 
 from config import BridgeConfig, SERVICE_NAME, load_config, save_config, service_config_path
 from models import BackendError, normalize_rgb
-from msi_settings import SettingsPermissionError
+from msi_settings import (
+    DEVICE_NOTIFY_SERVICE_HANDLE,
+    DisplayStateTracker,
+    GUID_CONSOLE_DISPLAY_STATE_STR,
+    GUID_MONITOR_POWER_ON_STR,
+    PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE,
+    SettingsPermissionError,
+    parse_display_state_from_ptr,
+)
 
 _LOGGER = logging.getLogger("msi_service")
 
@@ -146,6 +158,9 @@ class _ServiceControlHandler(BaseHTTPRequestHandler):
                     or new_cfg.openrgb_only_msi != ctrl.config.openrgb_only_msi
                 )
                 ctrl.config = new_cfg
+                ctrl.settings_manager.set_setting(
+                    "turn_off_on_screen_off", new_cfg.turn_off_on_screen_off
+                )
                 ctrl.settings_manager.set_setting("restore_on_wake", new_cfg.restore_on_wake)
                 ctrl.settings_manager.set_setting(
                     "sync_ram_with_motherboard", new_cfg.sync_ram_with_motherboard
@@ -170,7 +185,10 @@ class _ServiceControlHandler(BaseHTTPRequestHandler):
                 updated = ctrl.settings_manager.set_setting(
                     key, body["value"], reload_service=bool(body.get("reload_service", False))
                 )
-                if key == "restore_on_wake":
+                if key == "turn_off_on_screen_off":
+                    ctrl.config.turn_off_on_screen_off = body["value"]
+                    save_config(ctrl.config, ctrl.config_path)
+                elif key == "restore_on_wake":
                     ctrl.config.restore_on_wake = body["value"]
                     save_config(ctrl.config, ctrl.config_path)
                 elif key == "sync_ram_with_motherboard":
@@ -281,9 +299,11 @@ SERVICE_STOP_PENDING = 0x00000003
 SERVICE_RUNNING = 0x00000004
 SERVICE_ACCEPT_STOP = 0x00000001
 SERVICE_ACCEPT_SHUTDOWN = 0x00000004
+SERVICE_ACCEPT_POWEREVENT = 0x00000040
 SERVICE_CONTROL_STOP = 0x00000001
 SERVICE_CONTROL_INTERROGATE = 0x00000004
 SERVICE_CONTROL_SHUTDOWN = 0x00000005
+SERVICE_CONTROL_POWEREVENT = 0x0000000D
 
 
 class _SERVICE_STATUS(ctypes.Structure):
@@ -307,6 +327,7 @@ def run_windows_service(
         raise RuntimeError("Windows Service mode is only supported on Windows.")
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
 
     SERVICE_MAIN_PROC = ctypes.WINFUNCTYPE(None, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR))
     HANDLER_EX_PROC = ctypes.WINFUNCTYPE(
@@ -327,10 +348,18 @@ def run_windows_service(
     advapi32.SetServiceStatus.restype = wintypes.BOOL
     advapi32.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(_SERVICE_TABLE_ENTRYW)]
     advapi32.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
+    user32.RegisterPowerSettingNotification.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD
+    ]
+    user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+    user32.UnregisterPowerSettingNotification.argtypes = [wintypes.HANDLE]
+    user32.UnregisterPowerSettingNotification.restype = wintypes.BOOL
 
     stop_event = threading.Event()
     shutdown_flag = [False]
     status_handle_ref: list[int] = [0]
+    controller_ref: list[Any] = [None]
+    display_tracker = DisplayStateTracker()
 
     def set_status(state: int, exit_code: int = 0, wait_hint: int = 0) -> None:
         if not status_handle_ref[0]:
@@ -339,20 +368,54 @@ def run_windows_service(
         st.dwServiceType = SERVICE_WIN32_OWN_PROCESS
         st.dwCurrentState = state
         st.dwControlsAccepted = (
-            (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) if state == SERVICE_RUNNING else 0
+            (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT)
+            if state == SERVICE_RUNNING
+            else 0
         )
         st.dwWin32ExitCode = exit_code
         st.dwWaitHint = wait_hint
         advapi32.SetServiceStatus(status_handle_ref[0], ctypes.byref(st))
 
+    def dispatch_power(method_name: str) -> None:
+        ctrl = controller_ref[0]
+        fn = getattr(ctrl, method_name, None) if ctrl is not None else None
+        if fn is None:
+            return
+
+        def _worker() -> None:
+            try:
+                fn()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Service power handler %s failed: %s", method_name, err)
+
+        threading.Thread(target=_worker, name=f"msi-svc-{method_name}", daemon=True).start()
+
     @HANDLER_EX_PROC
-    def ctrl_handler(control: int, _event_type: int, _event_data: int, _ctx: int) -> int:
+    def ctrl_handler(control: int, event_type: int, event_data: int, _ctx: int) -> int:
         if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
             _LOGGER.info("Windows Service received stop/shutdown control (%d)", control)
             if control == SERVICE_CONTROL_SHUTDOWN:
                 shutdown_flag[0] = True
             set_status(SERVICE_STOP_PENDING, wait_hint=5000)
             stop_event.set()
+            return 0
+        if control == SERVICE_CONTROL_POWEREVENT:
+            if event_type == PBT_POWERSETTINGCHANGE and event_data:
+                state = parse_display_state_from_ptr(int(event_data))
+                if state is not None:
+                    transition = display_tracker.update(state)
+                    if transition == "off":
+                        _LOGGER.info("Service power event: Display OFF (state=0)")
+                        dispatch_power("handle_display_off")
+                    elif transition == "on":
+                        _LOGGER.info("Service power event: Display ON (state=1)")
+                        dispatch_power("handle_display_on")
+            elif event_type == PBT_APMSUSPEND:
+                _LOGGER.info("Service power event: System SUSPEND (PBT_APMSUSPEND)")
+                dispatch_power("handle_system_suspend")
+            elif event_type in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                _LOGGER.info("Service power event: System RESUME (event=0x%X)", event_type)
+                dispatch_power("handle_system_resume")
             return 0
         if control == SERVICE_CONTROL_INTERROGATE:
             return 0
@@ -370,10 +433,32 @@ def run_windows_service(
         cfg_file = config_path or service_config_path()
         cfg = load_config(cfg_file, for_service=True)
         controller = controller_factory(cfg, cfg_file)
+        controller_ref[0] = controller
         control_server: ServiceControlServer | None = None
         control_thread: threading.Thread | None = None
+        power_notif_handles: list[int] = []
 
         try:
+            # Register native SCM display-power notifications (works reliably in Session 0!)
+            for g_str in (GUID_CONSOLE_DISPLAY_STATE_STR, GUID_MONITOR_POWER_ON_STR):
+                g_buf = ctypes.create_string_buffer(uuid.UUID(g_str).bytes_le, 16)
+                h_notif = user32.RegisterPowerSettingNotification(
+                    handle, ctypes.byref(g_buf), DEVICE_NOTIFY_SERVICE_HANDLE
+                )
+                if h_notif:
+                    power_notif_handles.append(int(h_notif))
+                else:
+                    _LOGGER.warning(
+                        "RegisterPowerSettingNotification(%s) failed (WinError %d)",
+                        g_str,
+                        ctypes.get_last_error(),
+                    )
+            if power_notif_handles:
+                _LOGGER.info(
+                    "Registered %d native SCM display power notification(s)",
+                    len(power_notif_handles),
+                )
+
             control_server = ServiceControlServer(cfg.control_port, controller)
             control_thread = threading.Thread(
                 target=control_server.serve_forever,
@@ -397,6 +482,11 @@ def run_windows_service(
             set_status(SERVICE_STOPPED, exit_code=1)
             return
         finally:
+            for h_notif in power_notif_handles:
+                try:
+                    user32.UnregisterPowerSettingNotification(h_notif)
+                except Exception:
+                    pass
             if shutdown_flag[0] and getattr(controller.config, "turn_off_on_shutdown", False):
                 try:
                     _LOGGER.info("Turning off LEDs on Windows shutdown (turn_off_on_shutdown=True)")

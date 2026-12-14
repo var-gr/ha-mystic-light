@@ -738,6 +738,115 @@ class TestConfigAndTrayController(unittest.TestCase):
             t.join(timeout=3)
             comp.close()
 
+    def test_display_power_events_screen_off_and_startup_ram_sync(self) -> None:
+        import uuid
+        from models import DeviceState, LedState
+        from msi_settings import (
+            DisplayStateTracker,
+            GUID_CONSOLE_DISPLAY_STATE_STR,
+            parse_powerbroadcast_setting,
+        )
+
+        # 1. Verify POWERBROADCAST_SETTING parsing & edge-triggered display tracker
+        raw_off = uuid.UUID(GUID_CONSOLE_DISPLAY_STATE_STR).bytes_le + struct.pack("<II", 4, 0)
+        parsed = parse_powerbroadcast_setting(raw_off)
+        self.assertEqual(parsed, (GUID_CONSOLE_DISPLAY_STATE_STR, 0))
+
+        tracker = DisplayStateTracker()
+        self.assertIsNone(tracker.update(1))   # initial registration state ignored
+        self.assertIsNone(tracker.update(2))   # dimmed ignored
+        self.assertEqual(tracker.update(0), "off")
+        self.assertIsNone(tracker.update(0))   # duplicate off ignored
+        self.assertEqual(tracker.update(1), "on")
+        self.assertIsNone(tracker.update(1))   # duplicate on ignored
+
+        # 2. Verify startup RAM sync from motherboard + screen-off/on restore + LEDKeeper2 race guard
+        mb = MockBackend()
+        mb.initialize()
+        mb.set_all("MSI_MB", state="on", rgb=(0, 128, 255), style="Steady", brightness=5)
+
+        class _MismatchedRam(MockBackend):
+            backend_name = "pawnio_ram"
+
+            def initialize(self) -> None:
+                self._devices = [
+                    DeviceState(
+                        id="ENE_DRAM",
+                        name="DDR5 RGB RAM",
+                        leds=[
+                            LedState(0, "All RAM", True, (255, 0, 0), "Rainbow", ["Off", "Steady", "Rainbow"], 5, 5, 1, 4),
+                            LedState(1, "RAM Stick 1", True, (255, 0, 0), "Rainbow", ["Off", "Steady", "Rainbow"], 5, 5, 1, 4),
+                        ],
+                    )
+                ]
+
+        ram = _MismatchedRam()
+        ram.initialize()
+        comp = CompositeBackend([mb, ram])
+        comp.initialize()
+
+        # Startup sync immediately snaps mismatched RAM to motherboard's All Sync color & style
+        self.assertTrue(comp.sync_secondary_from_motherboard())
+        self.assertEqual(ram.get_devices()[0].leds[0].rgb, (0, 128, 255))
+        self.assertEqual(ram.get_devices()[0].leds[0].style, "Steady")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            last_state_file = Path(tmp) / "last_state.json"
+            srv = MysticLightHTTPServer(
+                ("127.0.0.1", 0),
+                comp,
+                token="pwr-tok",
+                last_state_path=last_state_file,
+            )
+            try:
+                # Monitor turns OFF while lights are ON -> both MB & RAM turn off
+                self.assertTrue(srv.handle_display_off(schedule_verify=False))
+                self.assertFalse(mb.get_devices()[0].leds[0].is_on)
+                self.assertFalse(ram.get_devices()[0].leds[0].is_on)
+
+                # Monitor turns ON -> both MB & RAM restore cleanly
+                self.assertTrue(srv.handle_display_on(schedule_resync=False))
+                self.assertTrue(mb.get_devices()[0].leds[0].is_on)
+                self.assertEqual(mb.get_devices()[0].leds[0].rgb, (0, 128, 255))
+                self.assertTrue(ram.get_devices()[0].leds[0].is_on)
+                self.assertEqual(ram.get_devices()[0].leds[0].rgb, (0, 128, 255))
+
+                # User explicitly turns lights OFF -> display off/on must NOT turn them back on
+                comp.set_all(None, state="off")
+                srv.record_all_command(None, {"state": "off"})
+                self.assertFalse(srv.handle_display_off(schedule_verify=False))
+                self.assertFalse(srv.handle_display_on(schedule_resync=False))
+                self.assertFalse(mb.get_devices()[0].leds[0].is_on)
+
+                # Explicit HA green command -> simulate LEDKeeper2 turning MB off early before our display-off event
+                comp.set_all(None, state="on", rgb=(0, 255, 0), style="Steady")
+                srv.record_all_command(None, {"state": "on", "rgb": (0, 255, 0), "style": "Steady"})
+                mb.set_all("MSI_MB", state="off")  # LEDKeeper2 raced ahead
+                self.assertTrue(srv.handle_display_off(schedule_verify=False))
+                self.assertFalse(ram.get_devices()[0].leds[0].is_on)
+                self.assertTrue(srv.handle_display_on(schedule_resync=False))
+                self.assertTrue(mb.get_devices()[0].leds[0].is_on)
+                self.assertEqual(mb.get_devices()[0].leds[0].rgb, (0, 255, 0))
+                self.assertTrue(ram.get_devices()[0].leds[0].is_on)
+                self.assertEqual(ram.get_devices()[0].leds[0].rgb, (0, 255, 0))
+
+                # If user sends an explicit HA command WHILE screen is off, display-on must NOT overwrite it
+                self.assertTrue(srv.handle_display_off(schedule_verify=False))
+                comp.set_all(None, state="on", rgb=(255, 255, 0), style="Steady")
+                srv.record_all_command(None, {"state": "on", "rgb": (255, 255, 0), "style": "Steady"})
+                self.assertFalse(srv.handle_display_on(schedule_resync=False))
+                self.assertEqual(mb.get_devices()[0].leds[0].rgb, (255, 255, 0))
+
+                # Verify persisted last_state.json restores exact color on next startup
+                comp.set_all(None, state="off")
+                self.assertTrue(srv.apply_persisted_last_state())
+                self.assertTrue(mb.get_devices()[0].leds[0].is_on)
+                self.assertEqual(mb.get_devices()[0].leds[0].rgb, (255, 255, 0))
+                self.assertEqual(ram.get_devices()[0].leds[0].rgb, (255, 255, 0))
+            finally:
+                srv.server_close()
+                comp.close()
+
 
 if __name__ == "__main__":
     unittest.main()

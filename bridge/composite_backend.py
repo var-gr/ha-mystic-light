@@ -77,6 +77,59 @@ class CompositeBackend(MysticLightBackend):
     def get_devices(self) -> list[DeviceState]:
         return self._rebuild_device_map()
 
+    def sync_secondary_from_motherboard(self) -> bool:
+        """Mirror the motherboard's current All Sync state onto secondary devices (e.g. DDR5 RAM).
+
+        Returns True if secondary devices were synced, False if skipped or no motherboard found.
+        """
+        if not self._sync_secondary():
+            return False
+        devices = self._rebuild_device_map()
+        mb_dev = next((d for d in devices if d.id == "MSI_MB"), None)
+        if mb_dev is None or not mb_dev.leds:
+            return False
+
+        mb_led = next(
+            (
+                l
+                for l in mb_dev.leds
+                if l.index == 17 or l.name.strip().lower() in ("all sync", "select all")
+            ),
+            mb_dev.leds[0],
+        )
+
+        synced_any = False
+        for other_id, other_owner in list(self._device_owner.items()):
+            if other_id == "MSI_MB":
+                continue
+            try:
+                if not mb_led.is_on:
+                    other_owner.set_all(other_id, state="off")
+                else:
+                    bright_pct: float | None = None
+                    if mb_led.max_brightness > 0 and mb_led.brightness is not None:
+                        bright_pct = round((mb_led.brightness / mb_led.max_brightness) * 100.0, 2)
+                    other_owner.set_all(
+                        other_id,
+                        state="on",
+                        rgb=mb_led.rgb,
+                        style=mb_led.style,
+                        brightness_pct=bright_pct,
+                        speed=mb_led.speed,
+                    )
+                synced_any = True
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Failed to sync %s from motherboard state: %s", other_id, err)
+
+        if synced_any:
+            _LOGGER.info(
+                "Synced secondary RGB devices to match motherboard All Sync (on=%s, style=%s, rgb=%s)",
+                mb_led.is_on,
+                mb_led.style,
+                mb_led.rgb,
+            )
+        return synced_any
+
     def set_led(
         self,
         device_id: str,

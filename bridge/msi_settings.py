@@ -13,11 +13,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import struct
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,6 +117,16 @@ BUILTIN_SETTINGS: tuple[MsiSettingSpec, ...] = (
         reg_path=MSI_SDKV2_REG_PATH,
     ),
     MsiSettingSpec(
+        key="turn_off_on_screen_off",
+        name="Turn Off LEDs on Screen Off",
+        reg_name=None,
+        true_str="1",
+        false_str="0",
+        icon="mdi:monitor-off",
+        description="Bridge setting: natively turn off Motherboard + DDR5 RAM LEDs when your monitor turns off, and restore them when it wakes.",
+        source="bridge",
+    ),
+    MsiSettingSpec(
         key="restore_on_wake",
         name="Re-apply HA Lights on Wake",
         reg_name=None,
@@ -165,6 +177,7 @@ class BaseSettingsManager:
 
     def __init__(self) -> None:
         self._bridge_flags: dict[str, bool] = {
+            "turn_off_on_screen_off": True,
             "restore_on_wake": True,
             "sync_ram_with_motherboard": True,
         }
@@ -205,6 +218,7 @@ class InMemorySettingsManager(BaseSettingsManager):
             "signalrgb_sync": False,
             "festival_mode": True,
             "enable_msi_sdk": True,
+            "turn_off_on_screen_off": True,
             "restore_on_wake": True,
             "sync_ram_with_motherboard": True,
         }
@@ -421,26 +435,113 @@ class WindowsMsiSettingsManager(BaseSettingsManager):
             return
 
 
-class WindowsWakeWatcher:
-    """Listens for Windows WM_POWERBROADCAST resume events on a background thread.
+# Windows Power Setting GUIDs for monitor / display state notifications
+GUID_CONSOLE_DISPLAY_STATE_STR = "6fe69556-704a-47a0-8f24-c28d936fda47"
+GUID_MONITOR_POWER_ON_STR = "02731015-4510-4526-99e6-e5a17ebd1aea"
+_DISPLAY_POWER_GUIDS_LE = {
+    uuid.UUID(GUID_CONSOLE_DISPLAY_STATE_STR).bytes_le,
+    uuid.UUID(GUID_MONITOR_POWER_ON_STR).bytes_le,
+}
 
-    When the PC wakes from sleep/hibernate, invokes `on_resume()` after a short
-    delay so the bridge can re-apply the last Home Assistant lighting state if
-    MSI Center's LEDKeeper2 overwrote it on wake.
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013
+DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
+DEVICE_NOTIFY_SERVICE_HANDLE = 0x00000001
+
+
+def parse_powerbroadcast_setting(raw_bytes: bytes) -> tuple[str, int] | None:
+    """Parse a Win32 POWERBROADCAST_SETTING buffer into (guid_str, dword_value)."""
+    if len(raw_bytes) < 21:
+        return None
+    guid_bytes = raw_bytes[:16]
+    data_len = struct.unpack_from("<I", raw_bytes, 16)[0]
+    if data_len >= 4 and len(raw_bytes) >= 24:
+        val = struct.unpack_from("<I", raw_bytes, 20)[0]
+    elif data_len >= 1:
+        val = raw_bytes[20]
+    else:
+        return None
+    return (str(uuid.UUID(bytes_le=guid_bytes)), int(val))
+
+
+def parse_display_state_from_ptr(lparam_ptr: int) -> int | None:
+    """Read display state (0=Off, 1=On, 2=Dimmed) from a Win32 POWERBROADCAST_SETTING pointer."""
+    if not lparam_ptr:
+        return None
+    import ctypes
+
+    raw = ctypes.string_at(lparam_ptr, 24)
+    if raw[:16] not in _DISPLAY_POWER_GUIDS_LE:
+        return None
+    parsed = parse_powerbroadcast_setting(raw)
+    if parsed is None:
+        return None
+    return parsed[1]
+
+
+class DisplayStateTracker:
+    """Tracks Windows display state transitions while ignoring initial & duplicate events."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: int | None = None
+
+    def update(self, new_state: int) -> str | None:
+        """Record a display state (0=Off, 1=On, 2=Dimmed).
+
+        Returns:
+          'off' on transition to Off (0)
+          'on'  on transition from Off (0) back to On (1)
+          None  on initial registration state, duplicate events, or dim (2)
+        """
+        with self._lock:
+            prev = self._state
+            self._state = new_state
+            if prev is None:
+                # Ignore initial notification emitted immediately by RegisterPowerSettingNotification
+                return None
+            if new_state == 0 and prev != 0:
+                return "off"
+            if new_state == 1 and prev == 0:
+                return "on"
+            return None
+
+
+class WindowsWakeWatcher:
+    """Listens for Windows display-off/on and sleep/resume events on a background thread.
+
+    Used in standalone user-session mode. (When running as a Windows Service,
+    SCM delivers SERVICE_CONTROL_POWEREVENT natively via win_service.py.)
     """
 
     WM_POWERBROADCAST = 0x0218
-    PBT_APMRESUMESUSPEND = 0x0007
-    PBT_APMRESUMEAUTOMATIC = 0x0012
+    PBT_APMSUSPEND = PBT_APMSUSPEND
+    PBT_APMRESUMESUSPEND = PBT_APMRESUMESUSPEND
+    PBT_APMRESUMEAUTOMATIC = PBT_APMRESUMEAUTOMATIC
+    PBT_POWERSETTINGCHANGE = PBT_POWERSETTINGCHANGE
     WM_QUIT = 0x0012
 
-    def __init__(self, on_resume: Callable[[], None], delay_seconds: float = 3.0) -> None:
+    def __init__(
+        self,
+        on_resume: Callable[[], None],
+        delay_seconds: float = 3.0,
+        *,
+        on_display_off: Callable[[], None] | None = None,
+        on_display_on: Callable[[], None] | None = None,
+        on_suspend: Callable[[], None] | None = None,
+    ) -> None:
         self._on_resume = on_resume
+        self._on_display_off = on_display_off
+        self._on_display_on = on_display_on
+        self._on_suspend = on_suspend
         self._delay_seconds = delay_seconds
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._stop_event = threading.Event()
         self._last_trigger = 0.0
+        self._display_tracker = DisplayStateTracker()
 
     def start(self) -> None:
         if sys.platform != "win32":
@@ -481,6 +582,18 @@ class WindowsWakeWatcher:
                 _LOGGER.warning("Failed to re-apply lighting state after wake: %s", err)
 
         threading.Thread(target=_worker, name="msi-wake-reapply", daemon=True).start()
+
+    def _dispatch_async(self, fn: Callable[[], None] | None, label: str) -> None:
+        if fn is None:
+            return
+
+        def _worker() -> None:
+            try:
+                fn()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Power event handler (%s) failed: %s", label, err)
+
+        threading.Thread(target=_worker, name=f"msi-power-{label}", daemon=True).start()
 
     def _run_loop(self) -> None:
         import ctypes
@@ -537,15 +650,32 @@ class WindowsWakeWatcher:
         user32.TranslateMessage.restype = wintypes.BOOL
         user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
         user32.DispatchMessageW.restype = LRESULT
+        user32.RegisterPowerSettingNotification.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD
+        ]
+        user32.RegisterPowerSettingNotification.restype = wintypes.HANDLE
+        user32.UnregisterPowerSettingNotification.argtypes = [wintypes.HANDLE]
+        user32.UnregisterPowerSettingNotification.restype = wintypes.BOOL
 
         @WNDPROC
         def wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-            if msg == self.WM_POWERBROADCAST and wparam in (
-                self.PBT_APMRESUMESUSPEND,
-                self.PBT_APMRESUMEAUTOMATIC,
-            ):
-                _LOGGER.info("Detected Windows resume from sleep (wParam=0x%X)", wparam)
-                self._trigger_delayed()
+            if msg == self.WM_POWERBROADCAST:
+                if wparam == self.PBT_POWERSETTINGCHANGE and lparam:
+                    state = parse_display_state_from_ptr(int(lparam))
+                    if state is not None:
+                        transition = self._display_tracker.update(state)
+                        if transition == "off":
+                            _LOGGER.info("Display turned OFF (state=0)")
+                            self._dispatch_async(self._on_display_off, "display-off")
+                        elif transition == "on":
+                            _LOGGER.info("Display turned ON (state=1)")
+                            self._dispatch_async(self._on_display_on, "display-on")
+                elif wparam == self.PBT_APMSUSPEND:
+                    _LOGGER.info("Detected Windows entering sleep (PBT_APMSUSPEND)")
+                    self._dispatch_async(self._on_suspend, "suspend")
+                elif wparam in (self.PBT_APMRESUMESUSPEND, self.PBT_APMRESUMEAUTOMATIC):
+                    _LOGGER.info("Detected Windows resume from sleep (wParam=0x%X)", wparam)
+                    self._trigger_delayed()
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
         # Keep reference to callback alive for the lifetime of the window
@@ -567,6 +697,16 @@ class WindowsWakeWatcher:
             user32.UnregisterClassW(class_name, hinst)
             return
 
+        # Register for monitor/console display power notifications
+        reg_handles: list[int] = []
+        for g_str in (GUID_CONSOLE_DISPLAY_STATE_STR, GUID_MONITOR_POWER_ON_STR):
+            g_buf = ctypes.create_string_buffer(uuid.UUID(g_str).bytes_le, 16)
+            h_notif = user32.RegisterPowerSettingNotification(
+                hwnd, ctypes.byref(g_buf), DEVICE_NOTIFY_WINDOW_HANDLE
+            )
+            if h_notif:
+                reg_handles.append(int(h_notif))
+
         msg = wintypes.MSG()
         try:
             while not self._stop_event.is_set():
@@ -576,5 +716,10 @@ class WindowsWakeWatcher:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            for h_notif in reg_handles:
+                try:
+                    user32.UnregisterPowerSettingNotification(h_notif)
+                except Exception:
+                    pass
             user32.DestroyWindow(hwnd)
             user32.UnregisterClassW(class_name, hinst)

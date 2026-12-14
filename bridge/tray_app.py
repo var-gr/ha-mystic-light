@@ -158,11 +158,15 @@ class BridgeController:
         config: BridgeConfig,
         config_path: Path | None = None,
         on_status_change: Callable[[], None] | None = None,
+        *,
+        is_service: bool = False,
     ) -> None:
         self.config = config
         self.config_path = config_path
         self._on_status_change = on_status_change
+        self._is_service = is_service
         self._lock = threading.RLock()
+        self._startup_cancel = threading.Event()
 
         self.backend: MysticLightBackend | None = None
         self.server: MysticLightHTTPServer | None = None
@@ -175,6 +179,9 @@ class BridgeController:
             InMemorySettingsManager()
             if config.backend == "mock"
             else WindowsMsiSettingsManager()
+        )
+        self.settings_manager.set_setting(
+            "turn_off_on_screen_off", config.turn_off_on_screen_off
         )
         self.settings_manager.set_setting("restore_on_wake", config.restore_on_wake)
         self.settings_manager.set_setting("sync_ram_with_motherboard", config.sync_ram_with_motherboard)
@@ -322,17 +329,25 @@ class BridgeController:
                         self.settings_manager = InMemorySettingsManager()
                 elif not isinstance(self.settings_manager, WindowsMsiSettingsManager):
                     self.settings_manager = WindowsMsiSettingsManager()
+                self.settings_manager.set_setting(
+                    "turn_off_on_screen_off", self.config.turn_off_on_screen_off
+                )
                 self.settings_manager.set_setting("restore_on_wake", self.config.restore_on_wake)
                 self.settings_manager.set_setting(
                     "sync_ram_with_motherboard", self.config.sync_ram_with_motherboard
                 )
 
+                last_state_file = (
+                    (self.config_path or default_config_path(for_service=self._is_service))
+                    .with_name("last_state.json")
+                )
                 server = MysticLightHTTPServer(
                     (self.config.host, self.config.port),
                     backend=backend,
                     tokens=self.config.active_tokens(),
                     settings_manager=self.settings_manager,
                     exposure_options=self._exposure_options(),
+                    last_state_path=last_state_file,
                 )
             except Exception as err:  # noqa: BLE001
                 self.last_error = str(err)
@@ -342,6 +357,7 @@ class BridgeController:
 
             self.backend = backend
             self.server = server
+            self._startup_cancel.clear()
             self._server_thread = threading.Thread(
                 target=server.serve_forever,
                 kwargs={"poll_interval": 0.4},
@@ -354,29 +370,18 @@ class BridgeController:
                 self._zeroconf = _OptionalZeroconf(backend, self.config.port)
                 self._zeroconf.start()
 
-            self._wake_watcher = WindowsWakeWatcher(on_resume=server.reapply_last_state)
-            self._wake_watcher.start()
+            # In Windows Service mode, SCM delivers SERVICE_CONTROL_POWEREVENT natively.
+            # In standalone tray mode, use a hidden user-session HWND for power broadcasts.
+            if not self._is_service:
+                self._wake_watcher = WindowsWakeWatcher(
+                    on_resume=lambda: server.handle_system_resume(delay_seconds=0.0),
+                    on_display_off=server.handle_display_off,
+                    on_display_on=server.handle_display_on,
+                    on_suspend=server.handle_system_suspend,
+                )
+                self._wake_watcher.start()
 
-            # Optional startup lighting action
-            try:
-                action = (self.config.startup_action or "keep").lower()
-                if action == "off":
-                    kwargs: dict[str, Any] = {"state": "off"}
-                    backend.set_all(None, **kwargs)
-                    server.record_all_command(None, kwargs)
-                elif action == "color":
-                    rgb_list = self.config.startup_color or [255, 110, 84]
-                    rgb = (int(rgb_list[0]), int(rgb_list[1]), int(rgb_list[2]))
-                    kwargs = {
-                        "state": "on",
-                        "rgb": rgb,
-                        "style": "Steady",
-                        "brightness_pct": float(self.config.startup_brightness_pct),
-                    }
-                    backend.set_all(None, **kwargs)
-                    server.record_all_command(None, kwargs)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("Startup lighting action (%s) failed: %s", self.config.startup_action, err)
+            self._apply_startup_lighting(backend, server)
 
             _LOGGER.info(
                 "Bridge started (backend=%s, host=%s, port=%d, auth=%s, exposure=%s)",
@@ -389,8 +394,89 @@ class BridgeController:
             self._notify()
             return True
 
+    def _apply_startup_lighting(
+        self, backend: MysticLightBackend, server: MysticLightHTTPServer
+    ) -> None:
+        """Apply startup lighting action and sync DDR5 RAM to match the motherboard.
+
+        Also schedules delayed boot-settle checks (+5s and +15s) that abort if
+        the user or Home Assistant sends any command, preventing MSI Center's
+        late-starting LEDKeeper2 from leaving RAM mismatched after Windows boot.
+        """
+        action = (self.config.startup_action or "keep").lower()
+
+        def _apply_once(is_settle: bool = False) -> None:
+            try:
+                if action == "off":
+                    kw: dict[str, Any] = {"state": "off"}
+                    backend.set_all(None, **kw)
+                    if not is_settle:
+                        server.record_all_command(None, kw)
+                elif action == "color":
+                    rgb_list = self.config.startup_color or [255, 110, 84]
+                    rgb = (int(rgb_list[0]), int(rgb_list[1]), int(rgb_list[2]))
+                    kw = {
+                        "state": "on",
+                        "rgb": rgb,
+                        "style": "Steady",
+                        "brightness_pct": float(self.config.startup_brightness_pct),
+                    }
+                    backend.set_all(None, **kw)
+                    if not is_settle:
+                        server.record_all_command(None, kw)
+                elif action == "restore_last":
+                    restored = server.apply_persisted_last_state()
+                    if not restored and hasattr(backend, "sync_secondary_from_motherboard"):
+                        backend.sync_secondary_from_motherboard()
+                else:
+                    # "keep": mirror current motherboard All Sync state onto DDR5 RAM
+                    if hasattr(backend, "sync_secondary_from_motherboard"):
+                        backend.sync_secondary_from_motherboard()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Startup lighting pass (%s) failed: %s", action, err)
+
+        _apply_once(is_settle=False)
+
+        # Skip delayed boot-settle threads for the mock backend in unit tests
+        if backend.backend_name == "mock":
+            return
+
+        initial_epoch = server.command_epoch
+        cancel_ev = self._startup_cancel
+
+        def _boot_settle() -> None:
+            for delay in (5.0, 10.0):
+                if cancel_ev.wait(delay):
+                    return
+                if self.server is not server or server.command_epoch != initial_epoch:
+                    return
+                _apply_once(is_settle=True)
+
+        threading.Thread(target=_boot_settle, name="msi-startup-settle", daemon=True).start()
+
+    def handle_display_off(self) -> None:
+        srv = self.server
+        if srv is not None:
+            srv.handle_display_off()
+
+    def handle_display_on(self) -> None:
+        srv = self.server
+        if srv is not None:
+            srv.handle_display_on()
+
+    def handle_system_suspend(self) -> None:
+        srv = self.server
+        if srv is not None:
+            srv.handle_system_suspend()
+
+    def handle_system_resume(self) -> None:
+        srv = self.server
+        if srv is not None:
+            srv.handle_system_resume()
+
     def stop(self) -> None:
         with self._lock:
+            self._startup_cancel.set()
             if self._wake_watcher is not None:
                 self._wake_watcher.stop()
                 self._wake_watcher = None
@@ -434,6 +520,9 @@ class BridgeController:
     def apply_config(self) -> bool:
         """Persist current config and start/stop bridge accordingly."""
         with self._lock:
+            self.settings_manager.set_setting(
+                "turn_off_on_screen_off", self.config.turn_off_on_screen_off
+            )
             self.settings_manager.set_setting("restore_on_wake", self.config.restore_on_wake)
             self.settings_manager.set_setting(
                 "sync_ram_with_motherboard", self.config.sync_ram_with_motherboard
@@ -1431,6 +1520,7 @@ class SettingsWindow:
 
         cfg = self._controller.config
         self._var_sync_ram = tk.BooleanVar(value=cfg.sync_ram_with_motherboard)
+        self._var_screen_off = tk.BooleanVar(value=cfg.turn_off_on_screen_off)
         self._var_wake = tk.BooleanVar(value=cfg.restore_on_wake)
         self._var_shutdown_off = tk.BooleanVar(value=cfg.turn_off_on_shutdown)
         self._var_ram_scale = tk.IntVar(value=cfg.ram_brightness_scale)
@@ -1443,9 +1533,14 @@ class SettingsWindow:
         ttk.Label(tab, text="Sync & Power Behavior", style="Bold.TLabel").pack(anchor="w")
         ttk.Checkbutton(
             tab,
-            text="Sync DDR5 RGB RAM with Motherboard All Sync automatically",
+            text="Sync DDR5 RGB RAM with Motherboard All Sync automatically (including on startup)",
             variable=self._var_sync_ram,
         ).pack(anchor="w", pady=(6, 2))
+        ttk.Checkbutton(
+            tab,
+            text="Turn off Motherboard + DDR5 RAM LEDs when monitor turns off (and restore on wake)",
+            variable=self._var_screen_off,
+        ).pack(anchor="w", pady=2)
         ttk.Checkbutton(
             tab,
             text="Re-apply last Home Assistant lighting state after PC wakes from sleep",
@@ -1479,9 +1574,9 @@ class SettingsWindow:
         ttk.Combobox(
             st_row,
             textvariable=self._var_startup_action,
-            values=("keep", "off", "color"),
+            values=("keep", "restore_last", "off", "color"),
             state="readonly",
-            width=10,
+            width=12,
         ).pack(side="left", padx=(0, 12))
         self._startup_swatch = tk.Label(st_row, text="   ", width=4, relief="solid", bd=1)
         self._startup_swatch.pack(side="left", padx=(0, 6))
@@ -1691,6 +1786,7 @@ class SettingsWindow:
         self._var_expose_diag.set(cfg.expose_diagnostics)
         self._var_all_sync_name.set(cfg.all_sync_name)
         self._var_sync_ram.set(cfg.sync_ram_with_motherboard)
+        self._var_screen_off.set(cfg.turn_off_on_screen_off)
         self._var_wake.set(cfg.restore_on_wake)
         self._var_shutdown_off.set(cfg.turn_off_on_shutdown)
         self._var_ram_scale.set(cfg.ram_brightness_scale)
@@ -1815,6 +1911,7 @@ class SettingsWindow:
         cfg.port = port
         cfg.backend = self._var_backend.get().strip() or "auto"
         cfg.restore_on_wake = bool(self._var_wake.get())
+        cfg.turn_off_on_screen_off = bool(self._var_screen_off.get())
         cfg.sync_ram_with_motherboard = bool(self._var_sync_ram.get())
         cfg.turn_off_on_shutdown = bool(self._var_shutdown_off.get())
         cfg.ram_brightness_scale = max(10, min(100, int(round(float(self._var_ram_scale.get())))))
@@ -2013,7 +2110,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.service:
         return run_windows_service(
-            controller_factory=lambda cfg, path: BridgeController(config=cfg, config_path=path),
+            controller_factory=lambda cfg, path: BridgeController(
+                config=cfg, config_path=path, is_service=True
+            ),
             config_path=args.config or service_config_path(),
         )
 
